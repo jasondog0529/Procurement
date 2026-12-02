@@ -1,0 +1,769 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. 全域預設拒絕所有未明確授權之讀寫路徑
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. 共用安全性驗證輔助函式
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string;
+    }
+
+    function currentEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function currentMemberKey() {
+      return currentEmail().replace('[^a-z0-9_\\-]', '_');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId && isValidId(userId);
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() && currentEmail() == 'jasondog83@gmail.com';
+    }
+
+    function memberDoc(workspaceId) {
+      return get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(currentMemberKey()));
+    }
+
+    function hasActiveMemberDoc(workspaceId) {
+      return exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(currentMemberKey()))
+        && memberDoc(workspaceId).data.status == 'active'
+        && memberDoc(workspaceId).data.email == currentEmail();
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isValidId(workspaceId)
+        && isSignedIn()
+        && (isBootstrappedAdmin() || hasActiveMemberDoc(workspaceId));
+    }
+
+    function isWorkspaceAdmin(workspaceId) {
+      return isValidId(workspaceId)
+        && isSignedIn()
+        && (isBootstrappedAdmin() || (hasActiveMemberDoc(workspaceId) && memberDoc(workspaceId).data.role == 'admin'));
+    }
+
+    function hasTeamPerm(workspaceId, permKey) {
+      return isWorkspaceAdmin(workspaceId)
+        || (isValidId(workspaceId)
+          && isSignedIn()
+          && hasActiveMemberDoc(workspaceId)
+          && memberDoc(workspaceId).data.permissions[permKey] == true);
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key) {
+      return !(key in data) || (data[key] is int || data[key] is float);
+    }
+
+    function isOptionalBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function isOptionalFollowOnExpansion(data) {
+      return !('followOnExpansion' in data)
+        || (data.followOnExpansion is map
+          && data.followOnExpansion.keys().hasAll(['enabled', 'status', 'statutoryBasis', 'milestones'])
+          && data.followOnExpansion.keys().hasOnly([
+            'enabled', 'status', 'expansionNumber', 'statutoryBasis',
+            'maxExpansionAmount', 'expansionAmount', 'expansionPeriodStart', 'expansionPeriodEnd',
+            'notes', 'milestones'
+          ])
+          && data.followOnExpansion.enabled is bool
+          && data.followOnExpansion.status is string
+          && data.followOnExpansion.status in ['planned', 'in_progress', 'completed', 'waived']
+          && isOptionalString(data.followOnExpansion, 'expansionNumber', 120)
+          && data.followOnExpansion.statutoryBasis is string
+          && data.followOnExpansion.statutoryBasis.size() <= 300
+          && isOptionalNumber(data.followOnExpansion, 'maxExpansionAmount')
+          && isOptionalNumber(data.followOnExpansion, 'expansionAmount')
+          && isOptionalString(data.followOnExpansion, 'expansionPeriodStart', 40)
+          && isOptionalString(data.followOnExpansion, 'expansionPeriodEnd', 40)
+          && isOptionalString(data.followOnExpansion, 'notes', 2000)
+          && data.followOnExpansion.milestones is list
+          && data.followOnExpansion.milestones.size() <= 20
+          && (data.followOnExpansion.milestones.size() == 0 || data.followOnExpansion.milestones[0] is map));
+    }
+
+    // 3. 個人空間實體結構驗證 Blueprints（向下相容）
+    function isValidWorkspaceMeta(data, userId) {
+      return data.keys().hasAll(['ownerUid', 'initialized', 'serverCreatedAt', 'serverUpdatedAt'])
+        && data.keys().hasOnly([
+          'ownerUid', 'initialized', 'sheetUrl', 'lastDriveSyncAt', 'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == userId && isValidId(data.ownerUid)
+        && data.initialized is bool
+        && isOptionalString(data, 'sheetUrl', 1000)
+        && isOptionalString(data, 'lastDriveSyncAt', 100)
+        && data.serverCreatedAt is timestamp
+        && data.serverUpdatedAt is timestamp;
+    }
+
+    function isValidProcurementCase(data, userId, caseId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'caseNumber', 'caseName', 'category',
+          'budgetAmount', 'tenderMethod', 'awardMethod',
+          'currentStageId', 'currentStageName', 'progressPercentage',
+          'nodes', 'createdAt', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'caseNumber', 'caseName', 'category',
+          'fiscalYear', 'budgetItemId', 'budgetAmount', 'awardAmount',
+          'tenderMethod', 'awardMethod', 'noReservePrice', 'hasPreInspection', 'legalBasisArticle',
+          'contractorName', 'contractorContact', 'contractorEmail',
+          'contractStartDate', 'contractEndDate', 'paymentFrequency', 'installments',
+          'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
+          'currentStageId', 'currentStageName', 'nextDeadlineNode', 'nextDeadlineDate',
+          'daysRemaining', 'progressPercentage', 'nodes',
+          'createdAt', 'updatedAt', 'tags', 'memo',
+          'hasFollowOnExpansion', 'followOnExpansion', 'isCarryover', 'sourceFiscalYear', 'parentCaseId', 'parentCaseNumber',
+          'createdByUid', 'createdByEmail', 'createdByName', 'assignedToEmail', 'assignedToName',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.id is string && data.id == caseId && isValidId(data.id)
+        && data.ownerUid is string && data.ownerUid == userId && isValidId(data.ownerUid)
+        && data.caseNumber is string && data.caseNumber.size() > 0 && data.caseNumber.size() <= 100
+        && data.caseName is string && data.caseName.size() > 0 && data.caseName.size() <= 300
+        && data.category is string && data.category in ['勞務', '財物', '工程']
+        && isOptionalNumber(data, 'fiscalYear')
+        && isOptionalString(data, 'budgetItemId', 128)
+        && (data.budgetAmount is int || data.budgetAmount is float) && data.budgetAmount >= 0
+        && isOptionalNumber(data, 'awardAmount')
+        && data.tenderMethod is string && data.tenderMethod.size() > 0 && data.tenderMethod.size() <= 200
+        && data.awardMethod is string && data.awardMethod.size() > 0 && data.awardMethod.size() <= 200
+        && isOptionalBool(data, 'noReservePrice')
+        && isOptionalBool(data, 'hasPreInspection')
+        && isOptionalString(data, 'legalBasisArticle', 500)
+        && isOptionalString(data, 'contractorName', 200)
+        && isOptionalString(data, 'contractorContact', 200)
+        && isOptionalString(data, 'contractorEmail', 200)
+        && isOptionalString(data, 'contractStartDate', 40)
+        && isOptionalString(data, 'contractEndDate', 40)
+        && (!('paymentFrequency' in data) || (data.paymentFrequency is string && data.paymentFrequency in ['once', 'monthly', 'quarterly', 'semiannual', 'milestone']))
+        && (!('installments' in data) || (data.installments is list && data.installments.size() <= 120 && (data.installments.size() == 0 || data.installments[0] is map)))
+        && isOptionalString(data, 'driveRootFolderId', 200)
+        && isOptionalString(data, 'driveRootFolderUrl', 1000)
+        && isOptionalString(data, 'spreadsheetId', 200)
+        && isOptionalString(data, 'spreadsheetUrl', 1000)
+        && data.currentStageId is string && data.currentStageId in ['stage_1_prep', 'stage_2_tender', 'stage_3_award', 'stage_4_execution', 'stage_5_acceptance']
+        && data.currentStageName is string && data.currentStageName.size() > 0 && data.currentStageName.size() <= 100
+        && isOptionalString(data, 'nextDeadlineNode', 200)
+        && isOptionalString(data, 'nextDeadlineDate', 40)
+        && isOptionalNumber(data, 'daysRemaining')
+        && (data.progressPercentage is int || data.progressPercentage is float) && data.progressPercentage >= 0 && data.progressPercentage <= 100
+        && data.nodes is list && data.nodes.size() <= 30 && (data.nodes.size() == 0 || data.nodes[0] is map)
+        && data.createdAt is string && data.createdAt.size() <= 60
+        && data.updatedAt is string && data.updatedAt.size() <= 60
+        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 20 && (data.tags.size() == 0 || data.tags[0] is string)))
+        && isOptionalString(data, 'memo', 4000)
+        && isOptionalBool(data, 'hasFollowOnExpansion')
+        && isOptionalFollowOnExpansion(data)
+        && isOptionalBool(data, 'isCarryover')
+        && isOptionalNumber(data, 'sourceFiscalYear')
+        && isOptionalString(data, 'parentCaseId', 128)
+        && isOptionalString(data, 'parentCaseNumber', 100)
+        && isOptionalString(data, 'createdByUid', 128)
+        && isOptionalString(data, 'createdByEmail', 200)
+        && isOptionalString(data, 'createdByName', 120)
+        && isOptionalString(data, 'assignedToEmail', 200)
+        && isOptionalString(data, 'assignedToName', 120)
+        && data.serverCreatedAt is timestamp
+        && data.serverUpdatedAt is timestamp;
+    }
+
+    function isValidBudgetItem(data, userId, budgetId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'fiscalYear', 'budgetCode', 'subjectName',
+          'accountType', 'budgetSource', 'approvedAmount', 'adjustedAmount',
+          'targetUtilizationRate', 'isRecurring', 'updatedAt',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'fiscalYear', 'budgetCode', 'subjectName',
+          'accountType', 'budgetSource', 'planPrefix', 'branchPlan',
+          'primaryCategory', 'secondaryCategory', 'unit', 'quantity', 'unitPrice',
+          'approvedAmount', 'adjustedAmount', 'lastYearApproved', 'lastYearExecuted',
+          'targetUtilizationRate', 'isRecurring', 'notes', 'updatedAt',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.id is string && data.id == budgetId && isValidId(data.id)
+        && data.ownerUid is string && data.ownerUid == userId && isValidId(data.ownerUid)
+        && data.fiscalYear is int && data.fiscalYear >= 90 && data.fiscalYear <= 250
+        && data.budgetCode is string && data.budgetCode.size() > 0 && data.budgetCode.size() <= 100
+        && data.subjectName is string && data.subjectName.size() > 0 && data.subjectName.size() <= 300
+        && data.accountType is string && data.accountType in ['經常門', '資本門']
+        && data.budgetSource is string && data.budgetSource.size() > 0 && data.budgetSource.size() <= 500
+        && isOptionalString(data, 'planPrefix', 200)
+        && isOptionalString(data, 'branchPlan', 200)
+        && isOptionalString(data, 'primaryCategory', 200)
+        && isOptionalString(data, 'secondaryCategory', 200)
+        && isOptionalString(data, 'unit', 60)
+        && isOptionalNumber(data, 'quantity')
+        && isOptionalNumber(data, 'unitPrice')
+        && (data.approvedAmount is int || data.approvedAmount is float) && data.approvedAmount >= 0
+        && (data.adjustedAmount is int || data.adjustedAmount is float)
+        && isOptionalNumber(data, 'lastYearApproved')
+        && isOptionalNumber(data, 'lastYearExecuted')
+        && (data.targetUtilizationRate is int || data.targetUtilizationRate is float) && data.targetUtilizationRate >= 0 && data.targetUtilizationRate <= 100
+        && data.isRecurring is bool
+        && isOptionalString(data, 'notes', 2000)
+        && data.updatedAt is string && data.updatedAt.size() <= 60
+        && data.serverCreatedAt is timestamp
+        && data.serverUpdatedAt is timestamp;
+    }
+
+    function isValidCaseHistory(data, userId, historyId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'timestamp', 'rocDateTime', 'action',
+          'fiscalYear', 'budgetCode', 'caseNumber', 'caseName',
+          'category', 'budgetAmount', 'reimbursedAmount',
+          'lastStageName', 'driveCleanupStatus', 'serverCreatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'timestamp', 'rocDateTime', 'action',
+          'fiscalYear', 'budgetCode', 'caseNumber', 'caseName',
+          'category', 'budgetAmount', 'awardAmount', 'reimbursedAmount',
+          'lastStageName', 'contractorName', 'driveCleanupStatus',
+          'operatorEmail', 'note', 'serverCreatedAt'
+        ])
+        && data.id is string && data.id == historyId && isValidId(data.id)
+        && data.ownerUid is string && data.ownerUid == userId && isValidId(data.ownerUid)
+        && data.timestamp is string && data.timestamp.size() <= 60
+        && data.rocDateTime is string && data.rocDateTime.size() <= 60
+        && data.action is string && data.action in ['deleted', 'created', 'updated']
+        && data.fiscalYear is int
+        && data.budgetCode is string && data.budgetCode.size() <= 100
+        && data.caseNumber is string && data.caseNumber.size() <= 100
+        && data.caseName is string && data.caseName.size() <= 300
+        && data.category is string && data.category.size() <= 40
+        && (data.budgetAmount is int || data.budgetAmount is float)
+        && isOptionalNumber(data, 'awardAmount')
+        && (data.reimbursedAmount is int || data.reimbursedAmount is float)
+        && data.lastStageName is string && data.lastStageName.size() <= 100
+        && isOptionalString(data, 'contractorName', 200)
+        && data.driveCleanupStatus is string && data.driveCleanupStatus.size() <= 300
+        && isOptionalString(data, 'operatorEmail', 200)
+        && isOptionalString(data, 'note', 1000)
+        && data.serverCreatedAt is timestamp;
+    }
+
+    // 4. 團隊共用工作區與 RBAC 權限驗證 Blueprints
+    function isValidTeamMeta(data, workspaceId) {
+      return data.keys().hasAll(['workspaceId', 'initialized', 'serverCreatedAt', 'serverUpdatedAt'])
+        && data.keys().hasOnly([
+          'workspaceId', 'initialized', 'sheetUrl', 'lastDriveSyncAt',
+          'sharedDriveRootFolderId', 'sharedDriveRootFolderUrl', 'sharedDriveOwnerEmail',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
+        && data.initialized is bool
+        && isOptionalString(data, 'sheetUrl', 1000)
+        && isOptionalString(data, 'lastDriveSyncAt', 100)
+        && isOptionalString(data, 'sharedDriveRootFolderId', 200)
+        && isOptionalString(data, 'sharedDriveRootFolderUrl', 1000)
+        && isOptionalString(data, 'sharedDriveOwnerEmail', 200)
+        && data.serverCreatedAt is timestamp
+        && data.serverUpdatedAt is timestamp;
+    }
+
+    function isValidTeamMember(data, workspaceId, memberId) {
+      return data.keys().hasAll([
+          'id', 'workspaceId', 'email', 'displayName', 'role', 'status',
+          'permissions', 'createdAt', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'workspaceId', 'email', 'displayName', 'title', 'role', 'status',
+          'permissions', 'addedByEmail', 'createdAt', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.id is string && data.id == memberId && isValidId(data.id)
+        && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() > 0 && data.displayName.size() <= 120
+        && isOptionalString(data, 'title', 120)
+        && data.role is string && data.role in ['admin', 'handler', 'accountant', 'viewer']
+        && data.status is string && data.status in ['active', 'disabled']
+        && data.permissions is map
+        && data.permissions.keys().hasAll([
+          'canCreateCase', 'canEditOwnCases', 'canEditAllCases', 'canDeleteCase',
+          'canManageBudgets', 'canManageBilling', 'canExportWorkspace', 'canManagePermissions'
+        ])
+        && data.permissions.keys().hasOnly([
+          'canCreateCase', 'canEditOwnCases', 'canEditAllCases', 'canDeleteCase',
+          'canManageBudgets', 'canManageBilling', 'canExportWorkspace', 'canManagePermissions'
+        ])
+        && data.permissions.canCreateCase is bool
+        && data.permissions.canEditOwnCases is bool
+        && data.permissions.canEditAllCases is bool
+        && data.permissions.canDeleteCase is bool
+        && data.permissions.canManageBudgets is bool
+        && data.permissions.canManageBilling is bool
+        && data.permissions.canExportWorkspace is bool
+        && data.permissions.canManagePermissions is bool
+        && isOptionalString(data, 'addedByEmail', 200)
+        && data.createdAt is string && data.createdAt.size() <= 60
+        && data.updatedAt is string && data.updatedAt.size() <= 60
+        && data.serverCreatedAt is timestamp
+        && data.serverUpdatedAt is timestamp;
+    }
+
+    function isValidTeamProcurementCase(data, workspaceId, caseId) {
+      return data.keys().hasAll([
+          'id', 'workspaceId', 'caseNumber', 'caseName', 'category',
+          'budgetAmount', 'tenderMethod', 'awardMethod',
+          'currentStageId', 'currentStageName', 'progressPercentage',
+          'nodes', 'createdAt', 'updatedAt',
+          'createdByUid', 'createdByEmail',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'workspaceId', 'caseNumber', 'caseName', 'category',
+          'fiscalYear', 'budgetItemId', 'budgetAmount', 'awardAmount',
+          'tenderMethod', 'awardMethod', 'noReservePrice', 'hasPreInspection', 'legalBasisArticle',
+          'contractorName', 'contractorContact', 'contractorEmail',
+          'contractStartDate', 'contractEndDate', 'paymentFrequency', 'installments',
+          'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
+          'currentStageId', 'currentStageName', 'nextDeadlineNode', 'nextDeadlineDate',
+          'daysRemaining', 'progressPercentage', 'nodes',
+          'createdAt', 'updatedAt', 'tags', 'memo',
+          'hasFollowOnExpansion', 'followOnExpansion', 'isCarryover', 'sourceFiscalYear', 'parentCaseId', 'parentCaseNumber',
+          'createdByUid', 'createdByEmail', 'createdByName', 'assignedToEmail', 'assignedToName',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.id is string && data.id == caseId && isValidId(data.id)
+        && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
+        && data.caseNumber is string && data.caseNumber.size() > 0 && data.caseNumber.size() <= 100
+        && data.caseName is string && data.caseName.size() > 0 && data.caseName.size() <= 300
+        && data.category is string && data.category in ['勞務', '財物', '工程']
+        && isOptionalNumber(data, 'fiscalYear')
+        && isOptionalString(data, 'budgetItemId', 128)
+        && (data.budgetAmount is int || data.budgetAmount is float) && data.budgetAmount >= 0
+        && isOptionalNumber(data, 'awardAmount')
+        && data.tenderMethod is string && data.tenderMethod.size() > 0 && data.tenderMethod.size() <= 200
+        && data.awardMethod is string && data.awardMethod.size() > 0 && data.awardMethod.size() <= 200
+        && isOptionalBool(data, 'noReservePrice')
+        && isOptionalBool(data, 'hasPreInspection')
+        && isOptionalString(data, 'legalBasisArticle', 500)
+        && isOptionalString(data, 'contractorName', 200)
+        && isOptionalString(data, 'contractorContact', 200)
+        && isOptionalString(data, 'contractorEmail', 200)
+        && isOptionalString(data, 'contractStartDate', 40)
+        && isOptionalString(data, 'contractEndDate', 40)
+        && (!('paymentFrequency' in data) || (data.paymentFrequency is string && data.paymentFrequency in ['once', 'monthly', 'quarterly', 'semiannual', 'milestone']))
+        && (!('installments' in data) || (data.installments is list && data.installments.size() <= 120 && (data.installments.size() == 0 || data.installments[0] is map)))
+        && isOptionalString(data, 'driveRootFolderId', 200)
+        && isOptionalString(data, 'driveRootFolderUrl', 1000)
+        && isOptionalString(data, 'spreadsheetId', 200)
+        && isOptionalString(data, 'spreadsheetUrl', 1000)
+        && data.currentStageId is string && data.currentStageId in ['stage_1_prep', 'stage_2_tender', 'stage_3_award', 'stage_4_execution', 'stage_5_acceptance']
+        && data.currentStageName is string && data.currentStageName.size() > 0 && data.currentStageName.size() <= 100
+        && isOptionalString(data, 'nextDeadlineNode', 200)
+        && isOptionalString(data, 'nextDeadlineDate', 40)
+        && isOptionalNumber(data, 'daysRemaining')
+        && (data.progressPercentage is int || data.progressPercentage is float) && data.progressPercentage >= 0 && data.progressPercentage <= 100
+        && data.nodes is list && data.nodes.size() <= 30 && (data.nodes.size() == 0 || data.nodes[0] is map)
+        && data.createdAt is string && data.createdAt.size() <= 60
+        && data.updatedAt is string && data.updatedAt.size() <= 60
+        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 20 && (data.tags.size() == 0 || data.tags[0] is string)))
+        && isOptionalString(data, 'memo', 4000)
+        && isOptionalBool(data, 'hasFollowOnExpansion')
+        && isOptionalFollowOnExpansion(data)
+        && isOptionalBool(data, 'isCarryover')
+        && isOptionalNumber(data, 'sourceFiscalYear')
+        && isOptionalString(data, 'parentCaseId', 128)
+        && isOptionalString(data, 'parentCaseNumber', 100)
+        && data.createdByUid is string && data.createdByUid.size() > 0 && data.createdByUid.size() <= 128
+        && data.createdByEmail is string && data.createdByEmail.size() > 0 && data.createdByEmail.size() <= 200
+        && isOptionalString(data, 'createdByName', 120)
+        && isOptionalString(data, 'assignedToEmail', 200)
+        && isOptionalString(data, 'assignedToName', 120)
+        && data.serverCreatedAt is timestamp
+        && data.serverUpdatedAt is timestamp;
+    }
+
+    function isValidTeamBudgetItem(data, workspaceId, budgetId) {
+      return data.keys().hasAll([
+          'id', 'workspaceId', 'fiscalYear', 'budgetCode', 'subjectName',
+          'accountType', 'budgetSource', 'approvedAmount', 'adjustedAmount',
+          'targetUtilizationRate', 'isRecurring', 'updatedAt',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'workspaceId', 'fiscalYear', 'budgetCode', 'subjectName',
+          'accountType', 'budgetSource', 'planPrefix', 'branchPlan',
+          'primaryCategory', 'secondaryCategory', 'unit', 'quantity', 'unitPrice',
+          'approvedAmount', 'adjustedAmount', 'lastYearApproved', 'lastYearExecuted',
+          'targetUtilizationRate', 'isRecurring', 'notes', 'updatedAt',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && data.id is string && data.id == budgetId && isValidId(data.id)
+        && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
+        && data.fiscalYear is int && data.fiscalYear >= 90 && data.fiscalYear <= 250
+        && data.budgetCode is string && data.budgetCode.size() > 0 && data.budgetCode.size() <= 100
+        && data.subjectName is string && data.subjectName.size() > 0 && data.subjectName.size() <= 300
+        && data.accountType is string && data.accountType in ['經常門', '資本門']
+        && data.budgetSource is string && data.budgetSource.size() > 0 && data.budgetSource.size() <= 500
+        && isOptionalString(data, 'planPrefix', 200)
+        && isOptionalString(data, 'branchPlan', 200)
+        && isOptionalString(data, 'primaryCategory', 200)
+        && isOptionalString(data, 'secondaryCategory', 200)
+        && isOptionalString(data, 'unit', 60)
+        && isOptionalNumber(data, 'quantity')
+        && isOptionalNumber(data, 'unitPrice')
+        && (data.approvedAmount is int || data.approvedAmount is float) && data.approvedAmount >= 0
+        && (data.adjustedAmount is int || data.adjustedAmount is float)
+        && isOptionalNumber(data, 'lastYearApproved')
+        && isOptionalNumber(data, 'lastYearExecuted')
+        && (data.targetUtilizationRate is int || data.targetUtilizationRate is float) && data.targetUtilizationRate >= 0 && data.targetUtilizationRate <= 100
+        && data.isRecurring is bool
+        && isOptionalString(data, 'notes', 2000)
+        && data.updatedAt is string && data.updatedAt.size() <= 60
+        && data.serverCreatedAt is timestamp
+        && data.serverUpdatedAt is timestamp;
+    }
+
+    function isValidTeamCaseHistory(data, workspaceId, historyId) {
+      return data.keys().hasAll([
+          'id', 'workspaceId', 'timestamp', 'rocDateTime', 'action',
+          'fiscalYear', 'budgetCode', 'caseNumber', 'caseName',
+          'category', 'budgetAmount', 'reimbursedAmount',
+          'lastStageName', 'driveCleanupStatus', 'serverCreatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'workspaceId', 'timestamp', 'rocDateTime', 'action',
+          'fiscalYear', 'budgetCode', 'caseNumber', 'caseName',
+          'category', 'budgetAmount', 'awardAmount', 'reimbursedAmount',
+          'lastStageName', 'contractorName', 'driveCleanupStatus',
+          'operatorEmail', 'note', 'serverCreatedAt'
+        ])
+        && data.id is string && data.id == historyId && isValidId(data.id)
+        && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
+        && data.timestamp is string && data.timestamp.size() <= 60
+        && data.rocDateTime is string && data.rocDateTime.size() <= 60
+        && data.action is string && data.action in ['deleted', 'created', 'updated']
+        && data.fiscalYear is int
+        && data.budgetCode is string && data.budgetCode.size() <= 100
+        && data.caseNumber is string && data.caseNumber.size() <= 100
+        && data.caseName is string && data.caseName.size() <= 300
+        && data.category is string && data.category.size() <= 40
+        && (data.budgetAmount is int || data.budgetAmount is float)
+        && isOptionalNumber(data, 'awardAmount')
+        && (data.reimbursedAmount is int || data.reimbursedAmount is float)
+        && data.lastStageName is string && data.lastStageName.size() <= 100
+        && isOptionalString(data, 'contractorName', 200)
+        && data.driveCleanupStatus is string && data.driveCleanupStatus.size() <= 300
+        && isOptionalString(data, 'operatorEmail', 200)
+        && isOptionalString(data, 'note', 1000)
+        && data.serverCreatedAt is timestamp;
+    }
+
+    function isValidTeamPresence(data, workspaceId, presenceId) {
+      return data.keys().hasAll([
+          'id', 'workspaceId', 'uid', 'email', 'displayName',
+          'role', 'currentTab', 'isEditing', 'lastSeenMs', 'serverUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'workspaceId', 'uid', 'email', 'displayName', 'photoURL',
+          'role', 'currentTab', 'activeCaseNumber', 'activeCaseName',
+          'isEditing', 'lastSeenMs', 'serverUpdatedAt'
+        ])
+        && data.id is string && data.id == presenceId && isValidId(data.id)
+        && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
+        && data.uid is string && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.email is string && data.email == currentEmail() && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() > 0 && data.displayName.size() <= 120
+        && isOptionalString(data, 'photoURL', 1000)
+        && data.role is string && data.role in ['admin', 'handler', 'accountant', 'viewer']
+        && data.currentTab is string && data.currentTab.size() > 0 && data.currentTab.size() <= 60
+        && isOptionalString(data, 'activeCaseNumber', 100)
+        && isOptionalString(data, 'activeCaseName', 300)
+        && data.isEditing is bool
+        && data.lastSeenMs is int && data.lastSeenMs >= 0
+        && data.serverUpdatedAt is timestamp;
+    }
+
+    // 5. 個人空間存取規則（保留向下相容）
+    match /users/{userId}/meta/{docId} {
+      allow get: if isOwner(userId) && docId == 'workspace';
+      allow list: if isOwner(userId) && existing().ownerUid == request.auth.uid;
+      allow create: if isOwner(userId)
+        && docId == 'workspace'
+        && isValidWorkspaceMeta(incoming(), userId)
+        && incoming().serverCreatedAt == request.time
+        && incoming().serverUpdatedAt == request.time;
+      allow update: if isOwner(userId)
+        && docId == 'workspace'
+        && isValidWorkspaceMeta(incoming(), userId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().serverCreatedAt == existing().serverCreatedAt
+        && incoming().serverUpdatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'initialized', 'sheetUrl', 'lastDriveSyncAt', 'serverUpdatedAt'
+        ]);
+      allow delete: if isOwner(userId) && docId == 'workspace';
+    }
+
+    match /users/{userId}/cases/{caseId} {
+      allow get: if isOwner(userId) && isValidId(caseId);
+      allow list: if isOwner(userId) && existing().ownerUid == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(caseId)
+        && isValidProcurementCase(incoming(), userId, caseId)
+        && incoming().serverCreatedAt == request.time
+        && incoming().serverUpdatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(caseId)
+        && isValidProcurementCase(incoming(), userId, caseId)
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().serverCreatedAt == existing().serverCreatedAt
+        && incoming().serverUpdatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'caseNumber', 'caseName', 'category', 'fiscalYear', 'budgetItemId',
+          'budgetAmount', 'awardAmount', 'tenderMethod', 'awardMethod',
+          'noReservePrice', 'hasPreInspection', 'legalBasisArticle',
+          'contractorName', 'contractorContact', 'contractorEmail',
+          'contractStartDate', 'contractEndDate', 'paymentFrequency', 'installments',
+          'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
+          'currentStageId', 'currentStageName', 'nextDeadlineNode', 'nextDeadlineDate',
+          'daysRemaining', 'progressPercentage', 'nodes', 'createdAt', 'updatedAt',
+          'tags', 'memo',
+          'hasFollowOnExpansion', 'followOnExpansion', 'isCarryover', 'sourceFiscalYear', 'parentCaseId', 'parentCaseNumber',
+          'createdByUid', 'createdByEmail', 'createdByName', 'assignedToEmail', 'assignedToName',
+          'serverUpdatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(caseId);
+    }
+
+    match /users/{userId}/budgets/{budgetId} {
+      allow get: if isOwner(userId) && isValidId(budgetId);
+      allow list: if isOwner(userId) && existing().ownerUid == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(budgetId)
+        && isValidBudgetItem(incoming(), userId, budgetId)
+        && incoming().serverCreatedAt == request.time
+        && incoming().serverUpdatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(budgetId)
+        && isValidBudgetItem(incoming(), userId, budgetId)
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().serverCreatedAt == existing().serverCreatedAt
+        && incoming().serverUpdatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'fiscalYear', 'budgetCode', 'subjectName', 'accountType', 'budgetSource',
+          'planPrefix', 'branchPlan', 'primaryCategory', 'secondaryCategory',
+          'unit', 'quantity', 'unitPrice', 'approvedAmount', 'adjustedAmount',
+          'lastYearApproved', 'lastYearExecuted', 'targetUtilizationRate',
+          'isRecurring', 'notes', 'updatedAt', 'serverUpdatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(budgetId);
+    }
+
+    match /users/{userId}/caseHistory/{historyId} {
+      allow get: if isOwner(userId) && isValidId(historyId);
+      allow list: if isOwner(userId) && existing().ownerUid == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(historyId)
+        && isValidCaseHistory(incoming(), userId, historyId)
+        && incoming().serverCreatedAt == request.time;
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(historyId);
+    }
+
+    // 6. 團隊共用工作區 RBAC 存取規則（/workspaces/{workspaceId}/...）
+    match /workspaces/{workspaceId}/meta/{docId} {
+      allow get: if isWorkspaceMember(workspaceId) && docId == 'workspace';
+      allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
+      allow create: if isWorkspaceAdmin(workspaceId)
+        && docId == 'workspace'
+        && isValidTeamMeta(incoming(), workspaceId)
+        && incoming().serverCreatedAt == request.time
+        && incoming().serverUpdatedAt == request.time;
+      allow update: if docId == 'workspace'
+        && isValidTeamMeta(incoming(), workspaceId)
+        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? isWorkspaceAdmin(workspaceId) : incoming().workspaceId == existing().workspaceId)
+        && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time) : incoming().serverCreatedAt == existing().serverCreatedAt)
+        && incoming().serverUpdatedAt == request.time
+        && (
+          isWorkspaceAdmin(workspaceId)
+          || (hasTeamPerm(workspaceId, 'canExportWorkspace') && incoming().diff(existing()).affectedKeys().hasOnly([
+            'initialized', 'sheetUrl', 'lastDriveSyncAt', 'serverUpdatedAt'
+          ]))
+        );
+      allow delete: if isWorkspaceAdmin(workspaceId) && docId == 'workspace';
+    }
+
+    match /workspaces/{workspaceId}/members/{memberId} {
+      // PII 隔離：一般成員僅可讀取自己的成員檔案以確認角色，禁止列舉其他同仁 Email；管理員可完整檢視與維護名冊
+      allow get: if isValidId(memberId) && (isWorkspaceAdmin(workspaceId) || (isSignedIn() && memberId == currentMemberKey()));
+      allow list: if isWorkspaceAdmin(workspaceId) && existing().workspaceId == workspaceId;
+      allow create: if isWorkspaceAdmin(workspaceId)
+        && isValidId(memberId)
+        && isValidTeamMember(incoming(), workspaceId, memberId)
+        && incoming().serverCreatedAt == request.time
+        && incoming().serverUpdatedAt == request.time;
+      allow update: if isWorkspaceAdmin(workspaceId)
+        && isValidId(memberId)
+        && isValidTeamMember(incoming(), workspaceId, memberId)
+        && ((!('id' in existing()) || !(existing().id is string) || existing().id.size() == 0) ? true : incoming().id == existing().id)
+        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? true : incoming().workspaceId == existing().workspaceId)
+        && ((!('email' in existing()) || !(existing().email is string) || existing().email.size() == 0) ? true : incoming().email == existing().email.lower())
+        && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? incoming().serverCreatedAt == request.time : incoming().serverCreatedAt == existing().serverCreatedAt)
+        && incoming().serverUpdatedAt == request.time;
+      allow delete: if isWorkspaceAdmin(workspaceId)
+        && isValidId(memberId)
+        && memberId != 'jasondog83_gmail_com';
+    }
+
+    match /workspaces/{workspaceId}/cases/{caseId} {
+      allow get: if isWorkspaceMember(workspaceId) && isValidId(caseId);
+      allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
+      allow create: if hasTeamPerm(workspaceId, 'canCreateCase')
+        && isValidId(caseId)
+        && isValidTeamProcurementCase(incoming(), workspaceId, caseId)
+        && ((incoming().createdByUid == request.auth.uid && incoming().createdByEmail == currentEmail()) || isWorkspaceAdmin(workspaceId))
+        && incoming().serverCreatedAt == request.time
+        && incoming().serverUpdatedAt == request.time;
+      allow update: if isWorkspaceMember(workspaceId)
+        && isValidId(caseId)
+        && isValidTeamProcurementCase(incoming(), workspaceId, caseId)
+        && ((!('id' in existing()) || !(existing().id is string) || existing().id.size() == 0) ? isWorkspaceAdmin(workspaceId) : incoming().id == existing().id)
+        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? isWorkspaceAdmin(workspaceId) : incoming().workspaceId == existing().workspaceId)
+        && ((!('createdByUid' in existing()) || !(existing().createdByUid is string) || existing().createdByUid.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().createdByUid == existing().createdByUid || isWorkspaceAdmin(workspaceId)))
+        && ((!('createdByEmail' in existing()) || !(existing().createdByEmail is string) || existing().createdByEmail.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().createdByEmail == existing().createdByEmail || isWorkspaceAdmin(workspaceId)))
+        && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time) : incoming().serverCreatedAt == existing().serverCreatedAt)
+        && incoming().serverUpdatedAt == request.time
+        && (
+          isWorkspaceAdmin(workspaceId)
+          || (hasTeamPerm(workspaceId, 'canEditAllCases') && incoming().diff(existing()).affectedKeys().hasOnly([
+            'caseNumber', 'caseName', 'category', 'fiscalYear', 'budgetItemId',
+            'budgetAmount', 'awardAmount', 'tenderMethod', 'awardMethod',
+            'noReservePrice', 'hasPreInspection', 'legalBasisArticle',
+            'contractorName', 'contractorContact', 'contractorEmail',
+            'contractStartDate', 'contractEndDate', 'paymentFrequency', 'installments',
+            'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
+            'currentStageId', 'currentStageName', 'nextDeadlineNode', 'nextDeadlineDate',
+            'daysRemaining', 'progressPercentage', 'nodes', 'createdAt', 'updatedAt',
+            'tags', 'memo',
+            'hasFollowOnExpansion', 'followOnExpansion', 'isCarryover', 'sourceFiscalYear', 'parentCaseId', 'parentCaseNumber',
+            'createdByName', 'assignedToEmail', 'assignedToName', 'serverUpdatedAt'
+          ]))
+          || (hasTeamPerm(workspaceId, 'canEditOwnCases')
+            && ((('createdByEmail' in existing()) && existing().createdByEmail is string && existing().createdByEmail.lower() == currentEmail()) || (('assignedToEmail' in existing()) && existing().assignedToEmail is string && existing().assignedToEmail.lower() == currentEmail()))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'caseNumber', 'caseName', 'category', 'fiscalYear', 'budgetItemId',
+              'budgetAmount', 'awardAmount', 'tenderMethod', 'awardMethod',
+              'noReservePrice', 'hasPreInspection', 'legalBasisArticle',
+              'contractorName', 'contractorContact', 'contractorEmail',
+              'contractStartDate', 'contractEndDate', 'paymentFrequency', 'installments',
+              'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
+              'currentStageId', 'currentStageName', 'nextDeadlineNode', 'nextDeadlineDate',
+              'daysRemaining', 'progressPercentage', 'nodes', 'createdAt', 'updatedAt',
+              'tags', 'memo',
+              'hasFollowOnExpansion', 'followOnExpansion', 'isCarryover', 'sourceFiscalYear', 'parentCaseId', 'parentCaseNumber',
+              'createdByName', 'serverUpdatedAt'
+            ]))
+          || (hasTeamPerm(workspaceId, 'canManageBilling')
+            && (
+              (hasActiveMemberDoc(workspaceId) && memberDoc(workspaceId).data.role == 'accountant')
+              || (('createdByEmail' in existing()) && existing().createdByEmail is string && existing().createdByEmail.lower() == currentEmail())
+              || (('assignedToEmail' in existing()) && existing().assignedToEmail is string && existing().assignedToEmail.lower() == currentEmail())
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'paymentFrequency', 'contractStartDate', 'contractEndDate', 'installments', 'updatedAt', 'serverUpdatedAt'
+            ]))
+        );
+      allow delete: if hasTeamPerm(workspaceId, 'canDeleteCase') && isValidId(caseId);
+    }
+
+    match /workspaces/{workspaceId}/budgets/{budgetId} {
+      allow get: if isWorkspaceMember(workspaceId) && isValidId(budgetId);
+      allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
+      allow create: if hasTeamPerm(workspaceId, 'canManageBudgets')
+        && isValidId(budgetId)
+        && isValidTeamBudgetItem(incoming(), workspaceId, budgetId)
+        && incoming().serverCreatedAt == request.time
+        && incoming().serverUpdatedAt == request.time;
+      allow update: if hasTeamPerm(workspaceId, 'canManageBudgets')
+        && isValidId(budgetId)
+        && isValidTeamBudgetItem(incoming(), workspaceId, budgetId)
+        && ((!('id' in existing()) || !(existing().id is string) || existing().id.size() == 0) ? isWorkspaceAdmin(workspaceId) : incoming().id == existing().id)
+        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? isWorkspaceAdmin(workspaceId) : incoming().workspaceId == existing().workspaceId)
+        && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time) : incoming().serverCreatedAt == existing().serverCreatedAt)
+        && incoming().serverUpdatedAt == request.time
+        && (
+          isWorkspaceAdmin(workspaceId)
+          || (!isWorkspaceAdmin(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fiscalYear', 'budgetCode', 'subjectName', 'accountType', 'budgetSource',
+            'planPrefix', 'branchPlan', 'primaryCategory', 'secondaryCategory',
+            'unit', 'quantity', 'unitPrice', 'approvedAmount', 'adjustedAmount',
+            'lastYearApproved', 'lastYearExecuted', 'targetUtilizationRate',
+            'isRecurring', 'notes', 'updatedAt', 'serverUpdatedAt'
+          ]))
+        );
+      allow delete: if hasTeamPerm(workspaceId, 'canManageBudgets') && isValidId(budgetId);
+    }
+
+    match /workspaces/{workspaceId}/caseHistory/{historyId} {
+      allow get: if isWorkspaceAdmin(workspaceId) && isValidId(historyId);
+      allow list: if isWorkspaceAdmin(workspaceId) && existing().workspaceId == workspaceId;
+      allow create: if hasTeamPerm(workspaceId, 'canDeleteCase')
+        && isValidId(historyId)
+        && isValidTeamCaseHistory(incoming(), workspaceId, historyId)
+        && incoming().serverCreatedAt == request.time;
+      allow update: if false;
+      allow delete: if isWorkspaceAdmin(workspaceId) && isValidId(historyId);
+    }
+
+    match /workspaces/{workspaceId}/presence/{presenceId} {
+      allow get: if isWorkspaceMember(workspaceId) && isValidId(presenceId);
+      allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
+      allow create: if isWorkspaceMember(workspaceId)
+        && isValidId(presenceId)
+        && presenceId == request.auth.uid
+        && isValidTeamPresence(incoming(), workspaceId, presenceId)
+        && incoming().serverUpdatedAt == request.time;
+      allow update: if isWorkspaceMember(workspaceId)
+        && isValidId(presenceId)
+        && presenceId == request.auth.uid
+        && isValidTeamPresence(incoming(), workspaceId, presenceId)
+        && incoming().id == existing().id
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().serverUpdatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'photoURL', 'role', 'currentTab',
+          'activeCaseNumber', 'activeCaseName', 'isEditing',
+          'lastSeenMs', 'serverUpdatedAt'
+        ]);
+      allow delete: if isWorkspaceMember(workspaceId)
+        && isValidId(presenceId)
+        && (presenceId == request.auth.uid || isWorkspaceAdmin(workspaceId));
+    }
+  }
+}
