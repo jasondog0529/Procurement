@@ -304,8 +304,8 @@ export const PermissionManagementModal: React.FC<PermissionManagementModalProps>
                           : 'bg-indigo-50/70 border-indigo-200'
                       }`}
                     >
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="space-y-1 min-w-0 flex-1">
+                      <div className="flex flex-col gap-3">
+                        <div className="space-y-1.5 min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-bold text-slate-900 text-sm flex items-center gap-1.5">
                               <FolderSync className="w-4 h-4 text-indigo-600 shrink-0" />

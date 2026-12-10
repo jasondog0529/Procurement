@@ -39,7 +39,13 @@ import {
 } from '../services/googleSitesDeployGenerator';
 import { BudgetItem, ProcurementCase } from '../types/procurement';
 import { copyTextSafely } from '../utils/clipboard';
-import { CloudSyncDiagnostics, TeamWorkspaceDriveConfig } from '../services/firestoreSync';
+import {
+  CloudSyncDiagnostics,
+  getFirestoreDatabaseConsoleUrl,
+  getFirestoreDatabaseId,
+  TeamWorkspaceDriveConfig
+} from '../services/firestoreSync';
+import { CloudSyncMode } from '../services/repository/DataRepository';
 
 export type DeployTab = 'embed' | 'sync' | 'gas_webapp';
 
@@ -51,12 +57,13 @@ interface GoogleSitesDeployModalProps {
   firebaseUser?: User | null;
   onGoogleSignIn: () => void;
   spreadsheetId?: string;
+  spreadsheetUrl?: string;
   onSaveStateToDrive: () => Promise<void>;
   onLoadStateFromDrive: () => Promise<void>;
   onRecoverCasesFromDrive?: (targetFiscalYear?: number) => Promise<void> | void;
   onConsolidateDriveFolders?: () => Promise<void> | void;
   onSetupSharedTeamDrive?: (customFolderUrlOrId?: string) => Promise<void> | void;
-  onForceCloudSync?: () => Promise<void> | void;
+  onForceCloudSync?: () => Promise<unknown> | void;
   onDownloadJsonBackup: () => void;
   onImportJsonBackup: (cases: ProcurementCase[], budgets: BudgetItem[]) => void;
   isSyncing: boolean;
@@ -69,6 +76,8 @@ interface GoogleSitesDeployModalProps {
   sharedDriveConfig?: TeamWorkspaceDriveConfig | null;
   lastDriveSyncAt?: string;
   pendingDirtyCount?: number;
+  syncMode?: CloudSyncMode;
+  onChangeSyncMode?: (mode: CloudSyncMode) => void;
   casesCount: number;
   budgetsCount: number;
   availableFiscalYears?: number[];
@@ -82,6 +91,7 @@ export const GoogleSitesDeployModal: React.FC<GoogleSitesDeployModalProps> = ({
   firebaseUser = null,
   onGoogleSignIn,
   spreadsheetId = '',
+  spreadsheetUrl = '',
   onSaveStateToDrive,
   onLoadStateFromDrive,
   onRecoverCasesFromDrive,
@@ -100,6 +110,8 @@ export const GoogleSitesDeployModal: React.FC<GoogleSitesDeployModalProps> = ({
   sharedDriveConfig = null,
   lastDriveSyncAt,
   pendingDirtyCount = 0,
+  syncMode = 'manual_commit',
+  onChangeSyncMode,
   casesCount,
   budgetsCount,
   availableFiscalYears = [116, 115, 114]
@@ -444,10 +456,10 @@ export const GoogleSitesDeployModal: React.FC<GoogleSitesDeployModalProps> = ({
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <div>
                     <h4 className="font-bold text-slate-900 text-sm">
-                      1. 團隊 Firestore 雲端即時資料庫（主同步：登入載入最新 ‧ 變更自動寫入）
+                      1. 團隊 Firestore 雲端資料庫（{syncMode === 'manual_commit' ? '手動「變更存儲」為主' : '背景即時雙向自動同步'}）
                     </h4>
                     <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
-                      <strong>Google AI Studio 預覽環境</strong>、<strong>獨立網頁版</strong>與<strong>Google Sites 入口</strong>登入同一 Google 帳號即可即時同步共用工作區 <code>tfd_telecom_main</code>，免手動進備份區還原。
+                      <strong>Google AI Studio 預覽環境</strong>、<strong>獨立網頁版</strong>與<strong>Google Sites 入口</strong>登入同一 Google 帳號即可載入共用工作區 <code>tfd_telecom_main</code>，免手動進備份區還原。
                     </p>
                   </div>
                   {firebaseUser ? (
@@ -466,6 +478,57 @@ export const GoogleSitesDeployModal: React.FC<GoogleSitesDeployModalProps> = ({
                   )}
                 </div>
 
+                {onChangeSyncMode && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => onChangeSyncMode('manual_commit')}
+                      className={`text-left p-3 rounded-xl border transition-all ${
+                        syncMode === 'manual_commit'
+                          ? 'bg-indigo-50 border-indigo-400 ring-1 ring-indigo-300'
+                          : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-slate-900 text-xs">
+                          手動「變更存儲」為主（建議）
+                        </span>
+                        {syncMode === 'manual_commit' && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-bold">
+                            目前使用
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
+                        暫停背景即時雙向自動同步，避免編輯途中互相覆寫；確認完成後點擊「變更存儲」統一寫入團隊雲端，登出／離開前亦會防呆確認。
+                      </p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onChangeSyncMode('auto_bidirectional')}
+                      className={`text-left p-3 rounded-xl border transition-all ${
+                        syncMode === 'auto_bidirectional'
+                          ? 'bg-indigo-50 border-indigo-400 ring-1 ring-indigo-300'
+                          : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-slate-900 text-xs">
+                          背景即時雙向自動同步
+                        </span>
+                        {syncMode === 'auto_bidirectional' && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-bold">
+                            目前使用
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
+                        每次編修案情、承辦人或預算項目後立即自動差異寫入雲端資料庫。
+                      </p>
+                    </button>
+                  </div>
+                )}
+
                 {cloudSyncDiagnostics && firebaseUser && (
                   <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-slate-700">
@@ -478,6 +541,33 @@ export const GoogleSitesDeployModal: React.FC<GoogleSitesDeployModalProps> = ({
                       <span className="font-mono text-[10px] text-slate-500">
                         工作區：{cloudSyncDiagnostics.workspaceId}（角色：{cloudSyncDiagnostics.accessRole} / {cloudSyncDiagnostics.accessStatus}）
                       </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/80 text-[10px] text-slate-600">
+                      <span className="font-mono break-all">
+                        指定 Firestore 資料庫：<strong className="text-slate-900">{getFirestoreDatabaseId()}</strong>（非空白的 (default) 庫）
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {(spreadsheetUrl || spreadsheetId) && (
+                          <a
+                            href={spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold hover:bg-emerald-100"
+                          >
+                            <span>開啟總控 Google Sheet</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                        <a
+                          href={getFirestoreDatabaseConsoleUrl()}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold hover:bg-indigo-100"
+                        >
+                          <span>開啟 Firebase 資料庫</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
                     </div>
                     {cloudSyncDiagnostics.lastError && (
                       <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 font-semibold break-all">
@@ -496,7 +586,11 @@ export const GoogleSitesDeployModal: React.FC<GoogleSitesDeployModalProps> = ({
                   >
                     <RefreshCw className={`w-4 h-4 ${isCloudSyncing ? 'animate-spin' : ''}`} />
                     <span>
-                      {isCloudSyncing ? '正在雙向同步團隊資料庫...' : '立即向雲端雙向核對最新進度（本機 ⇄ Firestore）'}
+                      {isCloudSyncing
+                        ? '正在執行變更存儲並核對雲端...'
+                        : syncMode === 'manual_commit'
+                        ? '立即執行「變更存儲」並核對雲端最新進度'
+                        : '立即向雲端雙向核對最新進度（本機 ⇄ Firestore）'}
                     </span>
                   </button>
                 )}

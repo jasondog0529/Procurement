@@ -34,13 +34,18 @@ interface GoogleWorkspaceModalProps {
   onGoogleSignIn: () => void;
   onCreateDriveFolders: (caseItem: ProcurementCase) => Promise<void>;
   onSyncAllCasesFromDrive?: () => Promise<void> | void;
+  onConsolidateAndMirrorPersonalDrive?: () => Promise<void> | void;
+  onImportPersonalDriveCases?: () => Promise<void> | void;
   onCreateGoogleSheet: () => Promise<void>;
+  onSyncSheetCaseMaster?: () => Promise<void> | void;
   onSyncCalendar: (caseItem: ProcurementCase) => Promise<void>;
   onCreateDocMemo: (caseItem: ProcurementCase, templateType: any) => Promise<void>;
   onCreateVendorForm: (caseItem: ProcurementCase) => Promise<void>;
   onOpenSitesDeploy?: () => void;
   isProcessing: boolean;
   isSyncingDrive?: boolean;
+  isMirroringPersonalDrive?: boolean;
+  isImportingPersonalDrive?: boolean;
   activeStatusMessage?: string;
   createdSpreadsheetUrl?: string;
   canExportWorkspace?: boolean;
@@ -56,13 +61,18 @@ export const GoogleWorkspaceModal: React.FC<GoogleWorkspaceModalProps> = ({
   onGoogleSignIn,
   onCreateDriveFolders,
   onSyncAllCasesFromDrive,
+  onConsolidateAndMirrorPersonalDrive,
+  onImportPersonalDriveCases,
   onCreateGoogleSheet,
+  onSyncSheetCaseMaster,
   onSyncCalendar,
   onCreateDocMemo,
   onCreateVendorForm,
   onOpenSitesDeploy,
   isProcessing,
   isSyncingDrive = false,
+  isMirroringPersonalDrive = false,
+  isImportingPersonalDrive = false,
   activeStatusMessage,
   createdSpreadsheetUrl,
   canExportWorkspace = true,
@@ -173,7 +183,7 @@ export const GoogleWorkspaceModal: React.FC<GoogleWorkspaceModalProps> = ({
                 </span>
               </div>
               <p className="text-slate-600 text-[11px] leading-relaxed">
-                自動在您的雲端硬碟建立：<code>📁 採購管理總目錄/{currentCase?.fiscalYear || 116}年度採購案/[案號]_[案名]/</code> 並生成 5 大標準子目錄（01_需求簽核、02_招標公告、03_評選決標、04_契約履約、05_驗收結案）。
+                團隊共用資料夾統一建立於：<code>📁 採購管理總目錄/{currentCase?.fiscalYear || 116}年度採購案/[案號]_[案名]/</code>；個人硬碟備份則獨立存放於 <code>📁 個人採購備份總目錄/2026年度採購案/</code> 明確區隔。
               </p>
               <div className="pt-2 flex flex-wrap items-center justify-between gap-2">
                 {currentCase?.driveRootFolderUrl ? (
@@ -218,6 +228,44 @@ export const GoogleWorkspaceModal: React.FC<GoogleWorkspaceModalProps> = ({
                     </span>
                   </button>
                 )}
+
+                {onConsolidateAndMirrorPersonalDrive && (
+                  <button
+                    type="button"
+                    disabled={isProcessing || isMirroringPersonalDrive || isImportingPersonalDrive}
+                    onClick={onConsolidateAndMirrorPersonalDrive}
+                    title="將個人「我的雲端硬碟」散落資料夾整理收攏至「📁 個人採購備份總目錄 / 📁 2026年度採購案」並鏡像備份（絕不異動團隊共用 116年度採購案）"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 rounded-xl text-xs font-bold transition-all disabled:opacity-50 cursor-pointer"
+                  >
+                    {isMirroringPersonalDrive ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FolderKanban className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {isMirroringPersonalDrive ? '整併同步中...' : '整理並備份個人 Drive (2026年度)'}
+                    </span>
+                  </button>
+                )}
+
+                {onImportPersonalDriveCases && (
+                  <button
+                    type="button"
+                    disabled={isProcessing || isImportingPersonalDrive || isMirroringPersonalDrive}
+                    onClick={onImportPersonalDriveCases}
+                    title="掃描您個人雲端硬碟中尚未納入團隊的採購案件資料夾，匯入團隊看板與 Firestore 並建立共用目錄"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-all disabled:opacity-50 cursor-pointer"
+                  >
+                    {isImportingPersonalDrive ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FolderSearch className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {isImportingPersonalDrive ? '掃描匯入中...' : '從個人 Drive 匯入案件至團隊'}
+                    </span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -236,7 +284,7 @@ export const GoogleWorkspaceModal: React.FC<GoogleWorkspaceModalProps> = ({
                 <p className="text-slate-600 text-[11px] leading-relaxed">
                   建立完整 6 工作表總庫：<code>Visual_Dashboard</code>（動態公式與視覺化圖表）、<code>Case_Master</code>、<code>Case_Timeline</code>（22節點）、<code>Budget_Master</code>（預算執行率）、<code>Payment_Reimbursement</code>（履約核銷）與 <code>Case_History</code>（刪除歷程）。
                 </p>
-                <div className="pt-2 flex items-center justify-between">
+                <div className="pt-2 flex flex-wrap items-center justify-between gap-2">
                   {createdSpreadsheetUrl ? (
                     <a
                       href={createdSpreadsheetUrl}
@@ -255,6 +303,19 @@ export const GoogleWorkspaceModal: React.FC<GoogleWorkspaceModalProps> = ({
                       className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all disabled:opacity-50"
                     >
                       一鍵建立採購總控庫
+                    </button>
+                  )}
+
+                  {onSyncSheetCaseMaster && (
+                    <button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={onSyncSheetCaseMaster}
+                      title="連線「採購管理總目錄 / 00_系統資料庫與歷程 / 📊 消防局電信股_採購預算核銷總控庫」Case_Master 分頁，補建並雙向同步 Firestore tfd_telecom_main/Case_Master"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-bold transition-all disabled:opacity-50 cursor-pointer"
+                    >
+                      <Cloud className="w-3.5 h-3.5" />
+                      <span>同步 Firestore Case_Master ⇄ Sheet</span>
                     </button>
                   )}
                 </div>

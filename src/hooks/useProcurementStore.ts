@@ -22,10 +22,11 @@ import {
 } from '../services/procurementDefaults';
 import { computeStatutoryPaymentDeadline } from '../services/budgetDefaults';
 import {
-  clearPendingDirtyCaseIds,
   IDataRepository,
+  markPendingDeletedCaseIds,
   markPendingDirtyCaseIds
 } from '../services/repository/DataRepository';
+import { BOOTSTRAP_ADMIN_EMAIL, normalizeEmail } from '../services/permissions';
 
 export function useProcurementStore(repository: IDataRepository) {
   const [cases, setCases] = useState<ProcurementCase[]>(() => {
@@ -166,7 +167,7 @@ export function useProcurementStore(repository: IDataRepository) {
   };
 
   const deleteCase = (caseId: string) => {
-    clearPendingDirtyCaseIds([caseId]);
+    markPendingDeletedCaseIds([caseId]);
     setCases((prev) => prev.filter((c) => c.id !== caseId));
     bumpLocalMutation();
   };
@@ -227,13 +228,38 @@ export function useProcurementStore(repository: IDataRepository) {
       prev.map((c) => {
         if (c.budgetItemId !== budgetId) return c;
         affectedIds.push(c.id);
-        return { ...c, budgetItemId: undefined, updatedAt: new Date().toISOString() };
+        return {
+          ...c,
+          budgetItemId: undefined,
+          budgetCode: undefined,
+          updatedAt: new Date().toISOString()
+        };
       })
     );
     if (affectedIds.length > 0) {
       bumpLocalMutation(affectedIds);
     } else {
       bumpLocalMutation();
+    }
+  };
+
+  const syncBudgetCodeToLinkedCases = (budgetId: string, budgetCode: string) => {
+    const cleanCode = budgetCode.trim();
+    const affectedIds: string[] = [];
+    setCases((prev) =>
+      prev.map((c) => {
+        if (c.budgetItemId !== budgetId) return c;
+        if ((c.budgetCode || '').trim() === cleanCode) return c;
+        affectedIds.push(c.id);
+        return {
+          ...c,
+          budgetCode: cleanCode || undefined,
+          updatedAt: new Date().toISOString()
+        };
+      })
+    );
+    if (affectedIds.length > 0) {
+      bumpLocalMutation(affectedIds);
     }
   };
 
@@ -256,10 +282,15 @@ export function useProcurementStore(repository: IDataRepository) {
   ) => {
     if (updates.length === 0) return;
     const map = new Map(updates.map((u) => [u.caseId, u]));
+    const actuallyChangedIds: string[] = [];
     setCases((prev) =>
       prev.map((c) => {
         const hit = map.get(c.id);
         if (!hit) return c;
+        if (c.driveRootFolderId === hit.folderId && c.driveRootFolderUrl === hit.folderUrl) {
+          return c;
+        }
+        actuallyChangedIds.push(c.id);
         return recalculateCase({
           ...c,
           driveRootFolderId: hit.folderId,
@@ -267,7 +298,93 @@ export function useProcurementStore(repository: IDataRepository) {
         });
       })
     );
-    bumpLocalMutation(updates.map((u) => u.caseId));
+    if (actuallyChangedIds.length > 0) {
+      bumpLocalMutation(actuallyChangedIds);
+    }
+  };
+
+  const updateCaseAssignee = (
+    caseId: string,
+    assignedToEmail?: string,
+    assignedToName?: string
+  ) => {
+    const normalizedEmail = assignedToEmail?.trim().toLowerCase() || undefined;
+    const resolvedName = normalizedEmail
+      ? assignedToName?.trim() || normalizedEmail.split('@')[0]
+      : undefined;
+
+    setCases((prev) =>
+      prev.map((c) => {
+        if (c.id !== caseId) return c;
+        return recalculateCase({
+          ...c,
+          assignedToEmail: normalizedEmail,
+          assignedToName: resolvedName
+        });
+      })
+    );
+    bumpLocalMutation([caseId]);
+  };
+
+  const backfillCaseAttributions = (
+    updates: Array<{
+      caseId: string;
+      assignedToEmail?: string;
+      assignedToName?: string;
+      createdByEmail?: string;
+      createdByName?: string;
+    }>
+  ): string[] => {
+    if (!updates || updates.length === 0) return [];
+    const byId = new Map(updates.map((u) => [u.caseId, u]));
+    const changedIds: string[] = [];
+    setCases((prev) =>
+      prev.map((c) => {
+        const hit = byId.get(c.id);
+        if (!hit) return c;
+        const currentAssignedEmail = normalizeEmail(c.assignedToEmail);
+        const currentAssignedName = c.assignedToName?.trim() || '';
+        const incomingAssignedEmail = normalizeEmail(hit.assignedToEmail);
+        const incomingAssignedName = hit.assignedToName?.trim() || '';
+        const isAdminPlaceholder =
+          Boolean(c.memo?.includes('自動掃描還原')) &&
+          currentAssignedEmail === BOOTSTRAP_ADMIN_EMAIL &&
+          Boolean(incomingAssignedEmail && incomingAssignedEmail !== BOOTSTRAP_ADMIN_EMAIL);
+        const canBackfillAssignee =
+          !currentAssignedEmail || !currentAssignedName || isAdminPlaceholder;
+
+        const nextAssignedEmail = canBackfillAssignee
+          ? incomingAssignedEmail || currentAssignedEmail || undefined
+          : currentAssignedEmail || undefined;
+        const nextAssignedName = canBackfillAssignee
+          ? incomingAssignedName || currentAssignedName || undefined
+          : currentAssignedName || undefined;
+        const nextCreatedByEmail =
+          normalizeEmail(c.createdByEmail) || normalizeEmail(hit.createdByEmail) || undefined;
+        const nextCreatedByName =
+          c.createdByName?.trim() || hit.createdByName?.trim() || undefined;
+        if (
+          nextAssignedEmail === c.assignedToEmail &&
+          nextAssignedName === c.assignedToName &&
+          nextCreatedByEmail === c.createdByEmail &&
+          nextCreatedByName === c.createdByName
+        ) {
+          return c;
+        }
+        changedIds.push(c.id);
+        return recalculateCase({
+          ...c,
+          assignedToEmail: nextAssignedEmail,
+          assignedToName: nextAssignedName,
+          createdByEmail: nextCreatedByEmail,
+          createdByName: nextCreatedByName
+        });
+      })
+    );
+    if (changedIds.length > 0) {
+      bumpLocalMutation(changedIds);
+    }
+    return changedIds;
   };
 
   const updateCaseFollowOn = (caseId: string, followOnExpansion: FollowOnExpansionInfo) => {
@@ -363,14 +480,17 @@ export function useProcurementStore(repository: IDataRepository) {
 
   const replaceAllCases = (
     rawCases: ProcurementCase[],
-    options?: { markDirty?: boolean; preserveUpdatedAt?: boolean }
+    options?: { markDirty?: boolean; preserveUpdatedAt?: boolean; dirtyIds?: string[] }
   ) => {
-    const shouldPreserveUpdatedAt = options?.preserveUpdatedAt ?? !options?.markDirty;
+    const shouldPreserveUpdatedAt =
+      options?.preserveUpdatedAt ?? !(options?.markDirty || (options?.dirtyIds?.length ?? 0) > 0);
     const migrated = rawCases.map((c) =>
       migrateCaseToLatestNodes(c, { preserveUpdatedAt: shouldPreserveUpdatedAt })
     );
     setCases(migrated);
-    if (options?.markDirty) {
+    if (options?.dirtyIds && options.dirtyIds.length > 0) {
+      bumpLocalMutation(options.dirtyIds);
+    } else if (options?.markDirty) {
       bumpLocalMutation(migrated.map((c) => c.id));
     }
     return migrated;
@@ -393,8 +513,11 @@ export function useProcurementStore(repository: IDataRepository) {
     updateCaseBilling,
     updateSingleInstallment,
     unbindBudgetFromCases,
+    syncBudgetCodeToLinkedCases,
     attachDriveFolderToCase,
     bulkUpdateCaseFolders,
+    updateCaseAssignee,
+    backfillCaseAttributions,
     updateCaseFollowOn,
     attachSpreadsheetToAllCases,
     replaceAllCases

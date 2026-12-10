@@ -118,8 +118,11 @@ export interface ProcurementCase {
   category: ProcurementCategory; // 勞務 / 財物 /工程
   fiscalYear?: number;           // 歸屬會計年度（民國年，如 115、116）
   budgetItemId?: string;         // 關聯預算科目識別碼（實現「預算 → 採購 → 核銷」串接）
+  budgetCode?: string;           // 關聯上層 Budget_Master 之預算科目代碼快取
   budgetAmount: number;          // 預算金額 (NTD)
   awardAmount?: number;          // 決標金額 (NTD，未決標前為 undefined)
+  reimbursedAmount?: number;     // 累計實支核銷金額快取 (由 Payment_Reimbursement 彙算)
+  reimbursementRate?: number;    // 實支核銷率快取 (%)
   tenderMethod: string;          // 招標方式（公開招標 / 限制性招標(第22條第1項第4款) / 公開取得報價單等）
   awardMethod: string;           // 決標原則（最低標 / 最有利標 / 準用最有利標 / 不訂底價議價等）
   noReservePrice?: boolean;      // 是否採「不訂底價」（採購法第47條，例如22-1-4不訂底價、固定價格給付），建議略過 1-4 底價簽核
@@ -158,6 +161,43 @@ export interface ProcurementCase {
   createdByName?: string;        // 建立者顯示姓名
   assignedToEmail?: string;      // 指派承辦人員 Email（小寫）
   assignedToName?: string;       // 指派承辦人員姓名
+}
+
+/** 總庫視覺化儀表板即時彙總文件結構（對應 Sheet/Firestore Visual_Dashboard） */
+export interface VisualDashboardSummary {
+  id: 'summary';
+  workspaceId: string;
+  totalCasesCount: number;
+  totalBudgetCount: number;
+  totalApprovedBudget: number;
+  totalAvailableBudget: number;
+  totalCaseBudget: number;
+  totalAwardAmount: number;
+  totalContractSavings: number;
+  totalReimbursedAmount: number;
+  totalRemainingAvailable: number;
+  avgProgressPercentage: number;
+  reimbursementRate: number;
+  stageDistribution: Array<{
+    stageId: StageId;
+    stageName: string;
+    caseCount: number;
+    budgetAmount: number;
+    reimbursedAmount: number;
+  }>;
+  categoryDistribution: Array<{
+    category: ProcurementCategory;
+    caseCount: number;
+    budgetAmount: number;
+    reimbursedAmount: number;
+  }>;
+  accountTypeSummary: Array<{
+    accountType: BudgetAccountType;
+    availableBudget: number;
+    committedAmount: number;
+    reimbursedAmount: number;
+  }>;
+  updatedAt: string;
 }
 
 /** 年度預算門別 */

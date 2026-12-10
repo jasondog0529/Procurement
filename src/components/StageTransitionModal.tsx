@@ -36,6 +36,7 @@ interface StageTransitionModalProps {
   targetStage: StageDefinition | null;
   accessToken: string | null;
   sharedDriveRootFolderId?: string;
+  requireSharedTeamRoot?: boolean;
   onClose: () => void;
   onConfirm: (options: {
     caseId: string;
@@ -54,6 +55,7 @@ export const StageTransitionModal: React.FC<StageTransitionModalProps> = ({
   targetStage,
   accessToken,
   sharedDriveRootFolderId,
+  requireSharedTeamRoot,
   onClose,
   onConfirm,
   onCreateDriveFolder
@@ -92,9 +94,12 @@ export const StageTransitionModal: React.FC<StageTransitionModalProps> = ({
           accessToken,
           caseItem.driveRootFolderId,
           caseItem.caseName,
-          sharedDriveRootFolderId
+          sharedDriveRootFolderId,
+          { requireSharedTeamRoot }
         ),
-        verifyCaseNodesWithDrive(caseItem, accessToken, sharedDriveRootFolderId)
+        verifyCaseNodesWithDrive(caseItem, accessToken, sharedDriveRootFolderId, {
+          requireSharedTeamRoot
+        })
       ])
         .then(async ([folder, caseVerifyRes]) => {
           setNodeVerifyMap(caseVerifyRes.nodeResults || {});

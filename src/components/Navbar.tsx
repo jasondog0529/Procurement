@@ -22,12 +22,14 @@ import {
   Server,
   Users,
   RefreshCw,
-  Pencil
+  Pencil,
+  Save
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ROLE_PRESET_MAP, WorkspaceAccessState } from '../services/permissions';
 import { WorkspacePresence } from '../services/firestoreSync';
+import { CloudSyncMode } from '../services/repository/DataRepository';
 
 export type NavTab = 'kanban' | 'table' | 'gantt' | 'timeline' | 'budget' | 'radar' | 'calculator' | 'bot';
 
@@ -77,6 +79,9 @@ interface NavbarProps {
   onGoogleSignIn: () => void;
   onGoogleSignOut: () => void;
   onForceCloudSync?: () => void;
+  pendingDirtyCount?: number;
+  hasSyncError?: boolean;
+  syncMode?: CloudSyncMode;
   onlineCollaborators?: WorkspacePresence[];
   currentUid?: string;
   urgentCount: number;
@@ -101,6 +106,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   onGoogleSignIn,
   onGoogleSignOut,
   onForceCloudSync,
+  pendingDirtyCount = 0,
+  hasSyncError = false,
+  syncMode = 'manual_commit',
   onlineCollaborators = [],
   currentUid,
   urgentCount,
@@ -377,7 +385,11 @@ export const Navbar: React.FC<NavbarProps> = ({
                     type="button"
                     onClick={onForceCloudSync}
                     disabled={isCloudSyncing}
-                    title="立即雙向強制同步雲端資料庫 (Firestore)"
+                    title={
+                      syncMode === 'manual_commit'
+                        ? '立即執行「變更存儲」並同步團隊雲端資料庫 (Firestore)'
+                        : '立即雙向強制同步雲端資料庫 (Firestore)'
+                    }
                     className="p-1 hover:bg-emerald-100 rounded-lg text-emerald-700 transition-colors disabled:opacity-50"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isCloudSyncing ? 'animate-spin' : ''}`} />
@@ -413,18 +425,23 @@ export const Navbar: React.FC<NavbarProps> = ({
                       {firebaseUser.displayName || '已連線 Google'}
                     </div>
                     <div className="text-[10px] text-sky-700 flex items-center gap-1">
-                      <Cloud className="w-2.5 h-2.5" /> 雲端自動同步中
+                      <Cloud className="w-2.5 h-2.5" />{' '}
+                      {syncMode === 'manual_commit' ? '手動變更存儲模式' : '雲端自動同步中'}
                     </div>
                   </div>
                   <span className="lg:hidden text-[10px] font-bold text-sky-800 hidden sm:inline">
-                    雲端已同步
+                    {syncMode === 'manual_commit' ? '手動存儲' : '雲端已同步'}
                   </span>
                   {onForceCloudSync && (
                     <button
                       type="button"
                       onClick={onForceCloudSync}
                       disabled={isCloudSyncing}
-                      title="立即雙向強制同步雲端資料庫 (Firestore)"
+                      title={
+                        syncMode === 'manual_commit'
+                          ? '立即執行「變更存儲」並同步團隊雲端資料庫 (Firestore)'
+                          : '立即雙向強制同步雲端資料庫 (Firestore)'
+                      }
                       className="p-1 hover:bg-sky-100 rounded-lg text-sky-700 transition-colors disabled:opacity-50"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${isCloudSyncing ? 'animate-spin' : ''}`} />
@@ -558,6 +575,36 @@ export const Navbar: React.FC<NavbarProps> = ({
               <Sparkles className="w-3.5 h-3.5 text-amber-500" />
               <span className="hidden sm:inline">Workspace 中心</span>
             </button>
+
+            {/* Explicit Save & Cloud Sync Button */}
+            {onForceCloudSync && (firebaseUser || pendingDirtyCount > 0 || hasSyncError) && (
+              <button
+                type="button"
+                onClick={onForceCloudSync}
+                disabled={isCloudSyncing}
+                title={
+                  syncMode === 'manual_commit'
+                    ? '立即執行「變更存儲」，以目前本機最終編修結果覆寫寫入團隊雲端資料庫'
+                    : '立即執行變更存儲並雙向同步至團隊雲端資料庫'
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 text-xs font-bold rounded-xl shadow-xs transition-all whitespace-nowrap disabled:opacity-60 ${
+                  pendingDirtyCount > 0 || hasSyncError
+                    ? 'bg-amber-500 hover:bg-amber-600 text-white border border-amber-600'
+                    : 'bg-emerald-600 hover:bg-emerald-700 text-white border border-emerald-700'
+                }`}
+              >
+                <Save className={`w-3.5 h-3.5 shrink-0 ${isCloudSyncing ? 'animate-pulse' : ''}`} />
+                <span>
+                  {isCloudSyncing
+                    ? '存儲中...'
+                    : pendingDirtyCount > 0
+                    ? `變更存儲 (${pendingDirtyCount})`
+                    : hasSyncError
+                    ? '重試存儲'
+                    : '變更存儲'}
+                </span>
+              </button>
+            )}
 
             {/* New Case Button */}
             {canCreateCase && (

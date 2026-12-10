@@ -9,13 +9,61 @@
  * 5. Payment_Reimbursement（履約定期分期計價與15日撥付控管明細）
  * 6. Case_History（採購案件刪除與異動稽核歷程）
  */
-import { BudgetItem, CaseHistoryEntry, ProcurementCase } from '../types/procurement';
+import {
+  BudgetItem,
+  CaseHistoryEntry,
+  ProcurementCase,
+  ProcurementCategory,
+  StageId
+} from '../types/procurement';
 import { computeBudgetSummary, computeCaseReimbursementStats } from './budgetDefaults';
-import { STAGES } from './procurementDefaults';
+import {
+  extractFiscalYearFromCaseNumber,
+  generateDefaultNodes,
+  recalculateCase,
+  STAGES
+} from './procurementDefaults';
+import { normalizeEmail } from './permissions';
 
 export interface SheetCreationResult {
   spreadsheetId: string;
   spreadsheetUrl: string;
+}
+
+export interface SheetSyncResult {
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  syncedTabs: string[];
+  updatedAt: string;
+}
+
+export interface SheetCaseMasterRow {
+  fiscalYear?: number;
+  budgetCode?: string;
+  caseNumber: string;
+  caseName: string;
+  category: ProcurementCategory;
+  budgetAmount?: number;
+  awardAmount?: number;
+  contractorName?: string;
+  contractorContact?: string;
+  driveRootFolderUrl?: string;
+  driveRootFolderId?: string;
+  currentStageName?: string;
+  tenderMethod?: string;
+  awardMethod?: string;
+  assignedToName?: string;
+  assignedToEmail?: string;
+}
+
+export interface SheetMasterSnapshot {
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  caseMasterRows: SheetCaseMasterRow[];
+  budgets: BudgetItem[];
+  deletedCaseNumbers: Set<string>;
+  explicitDeletedCaseNumbers?: Set<string>;
+  createdMissingTabs: string[];
 }
 
 function buildSheetsApiError(status: number, apiMessage: string): Error {
@@ -114,15 +162,48 @@ const CASE_HISTORY_HEADERS = [
   '異動說明備註'
 ];
 
+function asSheetPlainText(value?: string): string {
+  const clean = String(value ?? '').trim();
+  if (!clean) return '';
+  return clean.startsWith("'") ? clean : `'${clean}`;
+}
+
+/**
+ * 將 Google Sheets USER_ENTERED 可能誤判為日期格式的民國案號（如 `0116-08-01`、`0116/08/01`、`116/8/1`）
+ * 還原為標準純文字案號格式（`116-08-01`），並清除多餘的前導單引號與全形連字號。
+ */
+export function normalizeSheetCaseNumberText(raw: unknown): string {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/^'+/, '')
+    .replace(/[－—–]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+
+  const dateLike = cleaned.match(/^0?(\d{2,3})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (dateLike) {
+    const yr = Number(dateLike[1]);
+    const mm = Number(dateLike[2]);
+    const dd = Number(dateLike[3]);
+    if (yr >= 90 && yr <= 250 && mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+      return `${yr}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
+    }
+  }
+
+  return cleaned;
+}
+
 function formatCaseHistoryRow(entry: CaseHistoryEntry): (string | number)[] {
   const actionLabel =
     entry.action === 'deleted' ? '刪除採購案' : entry.action === 'created' ? '新增採購案' : '異動採購案';
+  const rawBudgetCode = entry.budgetCode || '未綁定';
   return [
     entry.rocDateTime,
     actionLabel,
     entry.fiscalYear || 115,
-    entry.budgetCode || '未綁定',
-    entry.caseNumber,
+    rawBudgetCode === '未綁定' ? '未綁定' : asSheetPlainText(rawBudgetCode),
+    asSheetPlainText(entry.caseNumber),
     entry.caseName,
     entry.category,
     entry.budgetAmount,
@@ -143,6 +224,263 @@ export function extractSpreadsheetIdFromUrl(url?: string): string | null {
   if (!url) return null;
   const match = url.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
   return match ? match[1] : null;
+}
+
+export const CASE_MASTER_HEADERS = [
+  '會計年度',
+  '歸屬預算科目代碼',
+  '採購案號',
+  '採購名稱',
+  '採購類別',
+  '預算金額(NTD)',
+  '決標金額(NTD)',
+  '累計已核銷金額(NTD)',
+  '核銷執行率(%)',
+  '得標廠商',
+  '廠商聯絡方式',
+  '案件資料夾連結',
+  '目前階段',
+  '下一個截止節點',
+  '預計截止日',
+  '距離天數',
+  '流程完成度(%)',
+  '招標/決標方式',
+  '跨年度/母案來源',
+  '後續擴充(22-1-7)與期程',
+  '承辦人員',
+  '承辦人Email'
+];
+
+export const CASE_TIMELINE_HEADERS = [
+  '關聯案號',
+  '採購名稱',
+  '流程階段代碼',
+  '流程節點名稱',
+  '所屬階段',
+  '是否啟用',
+  '法定/預定期限',
+  '實際完成日',
+  '警示提前天數',
+  '進度狀態',
+  '法定依據',
+  '階段說明',
+  '雲端目錄'
+];
+
+export const BUDGET_MASTER_HEADERS = [
+  '會計年度',
+  '預算科目代碼',
+  '預算項目名稱',
+  '門別',
+  '用途別科目',
+  '法定核定額(NTD)',
+  '流用調整(NTD)',
+  '可用預算總額(NTD)',
+  '去年核定額(NTD)',
+  '去年實支額(NTD)',
+  '採購動支佔用(NTD)',
+  '發包標餘款(NTD)',
+  '實支核銷總額(NTD)',
+  '尚可新動支餘額(NTD)',
+  '發包動支率(%)',
+  '預算實支使用率(%)',
+  '關聯採購案數',
+  '備註說明'
+];
+
+export const PAYMENT_REIMBURSEMENT_HEADERS = [
+  '會計年度',
+  '採購案號',
+  '採購名稱',
+  '歸屬預算代碼',
+  '付款週期',
+  '期別序號',
+  '期別說明',
+  '預定查驗日',
+  '契約應付(NTD)',
+  '憑證送達日',
+  '15日法定付款限',
+  '核銷撥付日',
+  '實支核銷(NTD)',
+  '傳票/憑證字號',
+  '核銷狀態'
+];
+
+const REQUIRED_PROCUREMENT_TABS: Array<{
+  title: string;
+  rowCount: number;
+  columnCount: number;
+  frozenRowCount?: number;
+}> = [
+  { title: 'Visual_Dashboard', rowCount: 60, columnCount: 22 },
+  { title: 'Case_Master', rowCount: 150, columnCount: 22, frozenRowCount: 1 },
+  { title: 'Case_Timeline', rowCount: 500, columnCount: 15, frozenRowCount: 1 },
+  { title: 'Budget_Master', rowCount: 150, columnCount: 18, frozenRowCount: 1 },
+  { title: 'Payment_Reimbursement', rowCount: 500, columnCount: 15, frozenRowCount: 1 },
+  { title: 'Case_History', rowCount: 300, columnCount: 15, frozenRowCount: 1 }
+];
+
+export function buildCaseMasterSheetValues(
+  cases: ProcurementCase[],
+  budgets: BudgetItem[] = []
+): (string | number)[][] {
+  const masterRows = cases.map((c) => {
+    const linkedBudget = budgets.find((b) => b.id === c.budgetItemId);
+    const billingStats = computeCaseReimbursementStats(c);
+    const sourceLabel = c.isCarryover
+      ? `跨年度轉入(原${c.sourceFiscalYear || ''}年${c.parentCaseNumber ? ` / ${c.parentCaseNumber}` : ''})`
+      : c.parentCaseNumber
+        ? `衍生自母案 ${c.parentCaseNumber}`
+        : '本年度新案';
+    const followOnStatusMap: Record<string, string> = {
+      planned: '保留擴充規劃中',
+      in_progress: '後續擴充履約中',
+      completed: '後續擴充已結案',
+      waived: '不予擴充'
+    };
+    const followOnLabel = c.followOnExpansion?.enabled
+      ? `${followOnStatusMap[c.followOnExpansion.status] || '已規劃'}${
+          c.followOnExpansion.expansionAmount
+            ? ` / NT$${c.followOnExpansion.expansionAmount.toLocaleString()}`
+            : ''
+        }${
+          c.followOnExpansion.expansionPeriodStart || c.followOnExpansion.expansionPeriodEnd
+            ? ` (${c.followOnExpansion.expansionPeriodStart || ''}~${c.followOnExpansion.expansionPeriodEnd || ''})`
+            : ''
+        }`
+      : '無';
+    const resolvedBudgetCode = linkedBudget?.budgetCode || c.budgetCode || '未綁定';
+    return [
+      c.fiscalYear || 116,
+      resolvedBudgetCode === '未綁定' ? '未綁定' : asSheetPlainText(resolvedBudgetCode),
+      asSheetPlainText(c.caseNumber),
+      c.caseName,
+      c.category,
+      c.budgetAmount,
+      c.awardAmount || '待決標',
+      billingStats.totalReimbursed,
+      `${billingStats.reimbursementRate}%`,
+      c.contractorName || '未確定',
+      c.contractorContact || '',
+      c.driveRootFolderUrl || '',
+      c.currentStageName,
+      c.nextDeadlineNode || '',
+      c.nextDeadlineDate || '',
+      c.daysRemaining !== undefined ? c.daysRemaining : '',
+      `${c.progressPercentage}%`,
+      `${c.tenderMethod} / ${c.awardMethod}`,
+      sourceLabel,
+      followOnLabel,
+      c.assignedToName || c.createdByName || '',
+      c.assignedToEmail || c.createdByEmail || ''
+    ];
+  });
+  return [CASE_MASTER_HEADERS, ...masterRows];
+}
+
+export function buildCaseTimelineSheetValues(cases: ProcurementCase[]): (string | number)[][] {
+  const timelineRows: (string | number)[][] = [];
+  cases.forEach((c) => {
+    (c.nodes || []).forEach((n) => {
+      timelineRows.push([
+        asSheetPlainText(c.caseNumber),
+        c.caseName,
+        n.code,
+        n.name,
+        n.stageName,
+        n.isEnabled ? '是' : '否(略過)',
+        n.targetDate,
+        n.actualDate || '',
+        n.alertDaysAhead,
+        n.status === 'completed'
+          ? '已完成'
+          : n.status === 'skipped'
+          ? '已略過'
+          : n.status === 'overdue'
+          ? '已逾期'
+          : n.status === 'upcoming'
+          ? '即將到期'
+          : '進行中',
+        n.legalReference,
+        n.description,
+        n.driveSubfolderName || ''
+      ]);
+    });
+  });
+  return [CASE_TIMELINE_HEADERS, ...timelineRows];
+}
+
+export function buildBudgetMasterSheetValues(
+  budgets: BudgetItem[] = [],
+  cases: ProcurementCase[] = []
+): (string | number)[][] {
+  const budgetRows = budgets.map((b) => {
+    const s = computeBudgetSummary(b, cases);
+    return [
+      b.fiscalYear,
+      asSheetPlainText(b.budgetCode),
+      b.subjectName,
+      b.accountType,
+      b.budgetSource,
+      b.approvedAmount,
+      b.adjustedAmount,
+      s.totalBudget,
+      b.lastYearApproved || 0,
+      b.lastYearExecuted || 0,
+      s.committedAmount,
+      s.contractSavings,
+      s.reimbursedAmount,
+      s.remainingAvailable,
+      `${s.commitRate}%`,
+      `${s.executionRate}%`,
+      s.linkedCases.length,
+      b.notes || ''
+    ];
+  });
+  return [BUDGET_MASTER_HEADERS, ...budgetRows];
+}
+
+export function buildPaymentReimbursementSheetValues(
+  cases: ProcurementCase[],
+  budgets: BudgetItem[] = []
+): (string | number)[][] {
+  const paymentRows: (string | number)[][] = [];
+  cases.forEach((c) => {
+    const linkedBudget = budgets.find((b) => b.id === c.budgetItemId);
+    (c.installments || []).forEach((inst) => {
+      const payBudgetCode = linkedBudget?.budgetCode || c.budgetCode || '未綁定';
+      paymentRows.push([
+        c.fiscalYear || 116,
+        asSheetPlainText(c.caseNumber),
+        c.caseName,
+        payBudgetCode === '未綁定' ? '未綁定' : asSheetPlainText(payBudgetCode),
+        c.paymentFrequency || 'once',
+        inst.periodIndex,
+        inst.periodLabel,
+        inst.dueDate,
+        inst.plannedAmount,
+        inst.invoiceReceivedDate || '',
+        inst.statutoryPayDeadline || '',
+        inst.reimbursedDate || '',
+        inst.reimbursedAmount,
+        inst.voucherNo || '',
+        inst.status === 'paid'
+          ? '已核銷撥付'
+          : inst.status === 'reimbursing'
+          ? '審核撥付中'
+          : inst.status === 'pending_review'
+          ? '待查驗請款'
+          : '尚未到期'
+      ]);
+    });
+  });
+  return [PAYMENT_REIMBURSEMENT_HEADERS, ...paymentRows];
+}
+
+export function buildCaseHistorySheetValues(
+  caseHistory: CaseHistoryEntry[] = []
+): (string | number)[][] {
+  return [CASE_HISTORY_HEADERS, ...caseHistory.map(formatCaseHistoryRow)];
 }
 
 /**
@@ -182,7 +520,7 @@ export async function createProcurementSpreadsheet(
             sheetId: 0,
             index: 1,
             title: 'Case_Master',
-            gridProperties: { rowCount: 150, columnCount: 20, frozenRowCount: 1 }
+            gridProperties: { rowCount: 150, columnCount: 22, frozenRowCount: 1 }
           }
         },
         {
@@ -233,225 +571,8 @@ export async function createProcurementSpreadsheet(
   const spreadsheetId = sheetData.spreadsheetId;
   const spreadsheetUrl = sheetData.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
 
-  // 2. 準備 Case_Master 資料列
-  const masterHeaders = [
-    '會計年度',
-    '歸屬預算科目代碼',
-    '採購案號',
-    '採購名稱',
-    '採購類別',
-    '預算金額(NTD)',
-    '決標金額(NTD)',
-    '累計已核銷金額(NTD)',
-    '核銷執行率(%)',
-    '得標廠商',
-    '廠商聯絡方式',
-    '案件資料夾連結',
-    '目前階段',
-    '下一個截止節點',
-    '預計截止日',
-    '距離天數',
-    '流程完成度(%)',
-    '招標/決標方式',
-    '跨年度/母案來源',
-    '後續擴充(22-1-7)與期程'
-  ];
-
-  const masterRows = cases.map(c => {
-    const linkedBudget = budgets.find(b => b.id === c.budgetItemId);
-    const billingStats = computeCaseReimbursementStats(c);
-    const sourceLabel = c.isCarryover
-      ? `跨年度轉入(原${c.sourceFiscalYear || ''}年${c.parentCaseNumber ? ` / ${c.parentCaseNumber}` : ''})`
-      : c.parentCaseNumber
-        ? `衍生自母案 ${c.parentCaseNumber}`
-        : '本年度新案';
-    const followOnStatusMap: Record<string, string> = {
-      planned: '保留擴充規劃中',
-      in_progress: '後續擴充履約中',
-      completed: '後續擴充已結案',
-      waived: '不予擴充'
-    };
-    const followOnLabel = c.followOnExpansion?.enabled
-      ? `${followOnStatusMap[c.followOnExpansion.status] || '已規劃'}${
-          c.followOnExpansion.expansionAmount
-            ? ` / NT$${c.followOnExpansion.expansionAmount.toLocaleString()}`
-            : ''
-        }${
-          c.followOnExpansion.expansionPeriodStart || c.followOnExpansion.expansionPeriodEnd
-            ? ` (${c.followOnExpansion.expansionPeriodStart || ''}~${c.followOnExpansion.expansionPeriodEnd || ''})`
-            : ''
-        }`
-      : '無';
-    return [
-      c.fiscalYear || 115,
-      linkedBudget?.budgetCode || '未綁定',
-      c.caseNumber,
-      c.caseName,
-      c.category,
-      c.budgetAmount,
-      c.awardAmount || '待決標',
-      billingStats.totalReimbursed,
-      `${billingStats.reimbursementRate}%`,
-      c.contractorName || '未確定',
-      c.contractorContact || '',
-      c.driveRootFolderUrl || '',
-      c.currentStageName,
-      c.nextDeadlineNode || '',
-      c.nextDeadlineDate || '',
-      c.daysRemaining !== undefined ? c.daysRemaining : '',
-      `${c.progressPercentage}%`,
-      `${c.tenderMethod} / ${c.awardMethod}`,
-      sourceLabel,
-      followOnLabel
-    ];
-  });
-
-  // 3. 準備 Case_Timeline 資料列
-  const timelineHeaders = [
-    '關聯案號',
-    '採購名稱',
-    '流程階段代碼',
-    '流程節點名稱',
-    '所屬階段',
-    '是否啟用',
-    '法定/預定期限',
-    '實際完成日',
-    '警示提前天數',
-    '進度狀態',
-    '法定依據',
-    '階段說明',
-    '雲端目錄'
-  ];
-
-  const timelineRows: any[][] = [];
-  cases.forEach(c => {
-    c.nodes.forEach(n => {
-      timelineRows.push([
-        c.caseNumber,
-        c.caseName,
-        n.code,
-        n.name,
-        n.stageName,
-        n.isEnabled ? '是' : '否(略過)',
-        n.targetDate,
-        n.actualDate || '',
-        n.alertDaysAhead,
-        n.status === 'completed'
-          ? '已完成'
-          : n.status === 'skipped'
-          ? '已略過'
-          : n.status === 'overdue'
-          ? '已逾期'
-          : n.status === 'upcoming'
-          ? '即將到期'
-          : '進行中',
-        n.legalReference,
-        n.description,
-        n.driveSubfolderName || ''
-      ]);
-    });
-  });
-
-  // 4. 準備 Budget_Master 資料列
-  const budgetHeaders = [
-    '會計年度',
-    '預算科目代碼',
-    '預算項目名稱',
-    '門別',
-    '用途別科目',
-    '法定核定額(NTD)',
-    '流用調整(NTD)',
-    '可用預算總額(NTD)',
-    '去年核定額(NTD)',
-    '去年實支額(NTD)',
-    '採購動支佔用(NTD)',
-    '發包標餘款(NTD)',
-    '實支核銷總額(NTD)',
-    '尚可新動支餘額(NTD)',
-    '發包動支率(%)',
-    '預算實支使用率(%)',
-    '關聯採購案數',
-    '備註說明'
-  ];
-
-  const budgetRows = budgets.map(b => {
-    const s = computeBudgetSummary(b, cases);
-    return [
-      b.fiscalYear,
-      b.budgetCode,
-      b.subjectName,
-      b.accountType,
-      b.budgetSource,
-      b.approvedAmount,
-      b.adjustedAmount,
-      s.totalBudget,
-      b.lastYearApproved || 0,
-      b.lastYearExecuted || 0,
-      s.committedAmount,
-      s.contractSavings,
-      s.reimbursedAmount,
-      s.remainingAvailable,
-      `${s.commitRate}%`,
-      `${s.executionRate}%`,
-      s.linkedCases.length,
-      b.notes || ''
-    ];
-  });
-
-  // 5. 準備 Payment_Reimbursement 資料列
-  const paymentHeaders = [
-    '會計年度',
-    '採購案號',
-    '採購名稱',
-    '歸屬預算代碼',
-    '付款週期',
-    '期別序號',
-    '期別說明',
-    '預定查驗日',
-    '契約應付(NTD)',
-    '憑證送達日',
-    '15日法定付款限',
-    '核銷撥付日',
-    '實支核銷(NTD)',
-    '傳票/憑證字號',
-    '核銷狀態'
-  ];
-
-  const paymentRows: any[][] = [];
-  cases.forEach(c => {
-    const linkedBudget = budgets.find(b => b.id === c.budgetItemId);
-    (c.installments || []).forEach(inst => {
-      paymentRows.push([
-        c.fiscalYear || 115,
-        c.caseNumber,
-        c.caseName,
-        linkedBudget?.budgetCode || '未綁定',
-        c.paymentFrequency || 'once',
-        inst.periodIndex,
-        inst.periodLabel,
-        inst.dueDate,
-        inst.plannedAmount,
-        inst.invoiceReceivedDate || '',
-        inst.statutoryPayDeadline || '',
-        inst.reimbursedDate || '',
-        inst.reimbursedAmount,
-        inst.voucherNo || '',
-        inst.status === 'paid'
-          ? '已核銷撥付'
-          : inst.status === 'reimbursing'
-          ? '審核撥付中'
-          : inst.status === 'pending_review'
-          ? '待查驗請款'
-          : '尚未到期'
-      ]);
-    });
-  });
-
-  // 6. 準備 Case_History 歷程資料列與 Visual_Dashboard 公式彙總表
-  const historyRows = caseHistory.map(formatCaseHistoryRow);
+  // 2. 準備六工作表資料並批次寫入
   const visualDashboardRows = buildVisualDashboardValues();
-
-  // 7. 批次寫入六個工作表
   const updateRes = await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
     {
@@ -468,24 +589,24 @@ export async function createProcurementSpreadsheet(
             values: visualDashboardRows
           },
           {
-            range: 'Case_Master!A1:T',
-            values: [masterHeaders, ...masterRows]
+            range: 'Case_Master!A1:V',
+            values: buildCaseMasterSheetValues(cases, budgets)
           },
           {
             range: 'Case_Timeline!A1:M',
-            values: [timelineHeaders, ...timelineRows]
+            values: buildCaseTimelineSheetValues(cases)
           },
           {
             range: 'Budget_Master!A1:R',
-            values: [budgetHeaders, ...budgetRows]
+            values: buildBudgetMasterSheetValues(budgets, cases)
           },
           {
             range: 'Payment_Reimbursement!A1:O',
-            values: [paymentHeaders, ...paymentRows]
+            values: buildPaymentReimbursementSheetValues(cases, budgets)
           },
           {
             range: 'Case_History!A1:O',
-            values: [CASE_HISTORY_HEADERS, ...historyRows]
+            values: buildCaseHistorySheetValues(caseHistory)
           }
         ]
       })
@@ -898,10 +1019,11 @@ export async function recordCaseDeletionInSheet(
         const rows: any[][] = masterData.values || [];
         const dateOnly = entry.rocDateTime.split(' ')[0];
 
+        const targetNumKey = normalizeSheetCaseKey(entry.caseNumber);
         for (let i = 0; i < rows.length; i++) {
-          const rowCaseNum = String(rows[i]?.[2] || '').trim();
+          const rowCaseNumKey = normalizeSheetCaseKey(String(rows[i]?.[2] || ''));
           const currentStageCol = String(rows[i]?.[12] || '');
-          if (rowCaseNum === entry.caseNumber && !currentStageCol.startsWith('已刪除')) {
+          if (rowCaseNumKey && rowCaseNumKey === targetNumKey && !currentStageCol.startsWith('已刪除')) {
             const rowNumber = i + 2;
             const patchRes = await fetch(
               `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/Case_Master!M${rowNumber}:N${rowNumber}?valueInputOption=USER_ENTERED`,
@@ -934,3 +1056,986 @@ export async function recordCaseDeletionInSheet(
   };
 }
 
+export async function ensureRequiredProcurementTabs(
+  spreadsheetId: string,
+  accessToken: string,
+  options?: { seedHeadersOnNewTabs?: boolean }
+): Promise<{ existingTitles: Set<string>; createdTabs: string[] }> {
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const metaRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodedId}?fields=sheets.properties(sheetId,title)`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    }
+  );
+  if (!metaRes.ok) {
+    const err = await metaRes.json().catch(() => ({}));
+    throw buildSheetsApiError(
+      metaRes.status,
+      `讀取總控試算表結構失敗: ${err.error?.message || metaRes.statusText}`
+    );
+  }
+
+  const metaData = await metaRes.json();
+  const existingTitles = new Set<string>(
+    (metaData.sheets || [])
+      .map((s: { properties?: { title?: string } }) => s.properties?.title || '')
+      .filter(Boolean)
+  );
+
+  const missingTabs = REQUIRED_PROCUREMENT_TABS.filter((t) => !existingTitles.has(t.title));
+  const createdTabs: string[] = [];
+  if (missingTabs.length > 0) {
+    const addRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodedId}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          requests: missingTabs.map((tab) => ({
+            addSheet: {
+              properties: {
+                title: tab.title,
+                gridProperties: {
+                  rowCount: tab.rowCount,
+                  columnCount: tab.columnCount,
+                  ...(tab.frozenRowCount ? { frozenRowCount: tab.frozenRowCount } : {})
+                }
+              }
+            }
+          }))
+        })
+      }
+    );
+    if (!addRes.ok) {
+      const err = await addRes.json().catch(() => ({}));
+      throw buildSheetsApiError(
+        addRes.status,
+        `補建 Google Sheet 分頁失敗: ${err.error?.message || addRes.statusText}`
+      );
+    }
+    missingTabs.forEach((t) => {
+      existingTitles.add(t.title);
+      createdTabs.push(t.title);
+    });
+
+    if (options?.seedHeadersOnNewTabs) {
+      const headerBatchData: Array<{ range: string; values: (string | number)[][] }> = [];
+      if (createdTabs.includes('Case_Master')) {
+        headerBatchData.push({ range: 'Case_Master!A1:V1', values: [CASE_MASTER_HEADERS] });
+      }
+      if (createdTabs.includes('Case_Timeline')) {
+        headerBatchData.push({ range: 'Case_Timeline!A1:M1', values: [CASE_TIMELINE_HEADERS] });
+      }
+      if (createdTabs.includes('Budget_Master')) {
+        headerBatchData.push({ range: 'Budget_Master!A1:R1', values: [BUDGET_MASTER_HEADERS] });
+      }
+      if (createdTabs.includes('Payment_Reimbursement')) {
+        headerBatchData.push({
+          range: 'Payment_Reimbursement!A1:O1',
+          values: [PAYMENT_REIMBURSEMENT_HEADERS]
+        });
+      }
+      if (createdTabs.includes('Case_History')) {
+        headerBatchData.push({ range: 'Case_History!A1:O1', values: [CASE_HISTORY_HEADERS] });
+      }
+      if (headerBatchData.length > 0) {
+        await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodedId}/values:batchUpdate`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              valueInputOption: 'USER_ENTERED',
+              data: headerBatchData
+            })
+          }
+        ).catch(() => {});
+      }
+    }
+  }
+
+  return { existingTitles, createdTabs };
+}
+
+function parseNumericCell(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val !== 'string') return undefined;
+  const cleaned = val.replace(/[,$\sNT元%]/gi, '').trim();
+  if (!cleaned || !/^-?\d+(\.\d+)?$/.test(cleaned)) return undefined;
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function normalizeSheetCaseKey(val?: string): string {
+  return normalizeSheetCaseNumberText(val)
+    .replace(/\s+/g, '')
+    .toLowerCase();
+}
+
+function extractDriveFolderIdFromUrl(url?: string): string | undefined {
+  if (!url) return undefined;
+  const match = url.match(/\/folders\/([a-zA-Z0-9_-]+)/);
+  if (match) return match[1];
+  const paramMatch = url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  return paramMatch ? paramMatch[1] : undefined;
+}
+
+function shortCaseHash(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function makeDeterministicSheetCaseId(caseNumber: string): string {
+  const cleanNum = caseNumber
+    .replace(/[^a-zA-Z0-9_-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 64);
+  const hash = shortCaseHash(normalizeSheetCaseKey(caseNumber) || caseNumber);
+  return `case-${cleanNum || 'sheet'}-${hash}`.slice(0, 128);
+}
+
+function resolveStageIdFromSheetName(stageName?: string): StageId | undefined {
+  const clean = String(stageName || '').trim();
+  if (!clean) return undefined;
+  const exact = STAGES.find((s) => s.name === clean || s.id === clean);
+  if (exact) return exact.id;
+  if (clean.includes('準備') || clean.includes('需求') || clean.startsWith('1.')) return 'stage_1_prep';
+  if (clean.includes('招標') || clean.startsWith('2.')) return 'stage_2_tender';
+  if (clean.includes('評選') || clean.includes('決標') || clean.startsWith('3.')) return 'stage_3_award';
+  if (clean.includes('履約') || clean.includes('計價') || clean.startsWith('4.')) return 'stage_4_execution';
+  if (clean.includes('驗收') || clean.includes('結案') || clean.startsWith('5.')) return 'stage_5_acceptance';
+  return undefined;
+}
+
+export function parseCaseMasterSheetRows(values: any[][]): {
+  rows: SheetCaseMasterRow[];
+  deletedCaseNumbers: Set<string>;
+} {
+  const rows: SheetCaseMasterRow[] = [];
+  const deletedCaseNumbers = new Set<string>();
+  const startIdx =
+    values.length > 0 &&
+    (String(values[0]?.[2] || '').trim() === '採購案號' ||
+      String(values[0]?.[0] || '').trim() === '會計年度')
+      ? 1
+      : 0;
+
+  for (let i = startIdx; i < values.length; i++) {
+    const row = values[i];
+    if (!Array.isArray(row)) continue;
+    const caseNumber = normalizeSheetCaseNumberText(row?.[2]);
+    const caseName = String(row?.[3] || '').trim();
+    const stageCol = String(row?.[12] || '').trim();
+    if (!caseNumber) continue;
+
+    if (stageCol.startsWith('已刪除')) {
+      deletedCaseNumbers.add(normalizeSheetCaseKey(caseNumber));
+      continue;
+    }
+
+    const rawBudgetCode = String(row?.[1] || '').trim().replace(/^'+/, '');
+    const budgetCode =
+      rawBudgetCode && rawBudgetCode !== '未綁定' && rawBudgetCode !== '-' ? rawBudgetCode : undefined;
+    const rawCat = String(row?.[4] || '').trim();
+    const category: ProcurementCategory =
+      rawCat === '財物' || rawCat === '工程' ? rawCat : '勞務';
+    const rawContractor = String(row?.[9] || '').trim();
+    const contractorName =
+      rawContractor && rawContractor !== '未確定' ? rawContractor : undefined;
+    const rawFolderUrl = String(row?.[11] || '').trim();
+    const driveRootFolderUrl =
+      rawFolderUrl.startsWith('http') ? rawFolderUrl : undefined;
+    const driveRootFolderId = extractDriveFolderIdFromUrl(driveRootFolderUrl);
+
+    const methodRaw = String(row?.[17] || '').trim();
+    const [tenderPart, awardPart] = methodRaw.split('/').map((s) => s.trim());
+
+    rows.push({
+      fiscalYear: parseNumericCell(row?.[0]),
+      budgetCode,
+      caseNumber,
+      caseName: caseName || caseNumber,
+      category,
+      budgetAmount: parseNumericCell(row?.[5]),
+      awardAmount: parseNumericCell(row?.[6]),
+      contractorName,
+      contractorContact: String(row?.[10] || '').trim() || undefined,
+      driveRootFolderUrl,
+      driveRootFolderId,
+      currentStageName: stageCol || undefined,
+      tenderMethod: tenderPart || undefined,
+      awardMethod: awardPart || undefined,
+      assignedToName: String(row?.[20] || '').trim() || undefined,
+      assignedToEmail: normalizeEmail(row?.[21]) || undefined
+    });
+  }
+
+  return { rows, deletedCaseNumbers };
+}
+
+export function parseBudgetMasterSheetRows(values: any[][]): BudgetItem[] {
+  const items: BudgetItem[] = [];
+  const startIdx =
+    values.length > 0 &&
+    (String(values[0]?.[1] || '').trim() === '預算科目代碼' ||
+      String(values[0]?.[0] || '').trim() === '會計年度')
+      ? 1
+      : 0;
+  const nowIso = new Date().toISOString();
+
+  for (let i = startIdx; i < values.length; i++) {
+    const row = values[i];
+    if (!Array.isArray(row)) continue;
+    const fiscalYear = parseNumericCell(row?.[0]);
+    const budgetCode = String(row?.[1] || '').trim().replace(/^'+/, '');
+    const subjectName = String(row?.[2] || '').trim();
+    if (!budgetCode || !subjectName) continue;
+    const accountType = String(row?.[3] || '').trim() === '資本門' ? '資本門' : '經常門';
+    const secondaryCategory = String(row?.[4] || '').trim();
+    const approvedAmount = Math.max(0, parseNumericCell(row?.[5]) ?? 0);
+    const adjustedAmount = parseNumericCell(row?.[6]) ?? 0;
+    const lastYearApproved = parseNumericCell(row?.[8]);
+    const lastYearExecuted = parseNumericCell(row?.[9]);
+    const notes = String(row?.[17] || '').trim() || undefined;
+    const cleanId =
+      `budget-${budgetCode}`
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 128) || `budget-${items.length + 1}`;
+    items.push({
+      id: cleanId,
+      fiscalYear: fiscalYear || 116,
+      budgetCode,
+      subjectName,
+      accountType,
+      budgetSource: secondaryCategory ? `${secondaryCategory}-${subjectName}` : subjectName,
+      secondaryCategory: secondaryCategory || undefined,
+      approvedAmount,
+      adjustedAmount,
+      lastYearApproved,
+      lastYearExecuted,
+      targetUtilizationRate: 95,
+      isRecurring: true,
+      notes,
+      updatedAt: nowIso
+    });
+  }
+
+  return items;
+}
+
+/**
+ * 讀取「📊 消防局電信股_採購預算核銷總控庫」中之 Case_Master / Budget_Master / Case_History 分頁完整資料，
+ * 若試算表尚缺 Case_Master 等標準分頁會自動建立並寫入表頭。
+ */
+export async function readProcurementMasterSheetSnapshot(
+  spreadsheetId: string,
+  accessToken: string
+): Promise<SheetMasterSnapshot> {
+  if (!accessToken) throw new Error('缺少 Google 授權憑證');
+  if (!spreadsheetId) throw new Error('缺少 Google Sheet 試算表識別碼');
+
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const spreadsheetUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
+
+  const { createdTabs } = await ensureRequiredProcurementTabs(spreadsheetId, accessToken, {
+    seedHeadersOnNewTabs: true
+  });
+
+  const rangesParams = [
+    'ranges=Case_Master!A1:V',
+    'ranges=Budget_Master!A1:R',
+    'ranges=Case_History!A1:O'
+  ].join('&');
+
+  const batchRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodedId}/values:batchGet?${rangesParams}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    }
+  );
+  if (!batchRes.ok) {
+    const err = await batchRes.json().catch(() => ({}));
+    throw buildSheetsApiError(
+      batchRes.status,
+      `讀取總控試算表 Case_Master 失敗: ${err.error?.message || batchRes.statusText}`
+    );
+  }
+
+  const batchData = await batchRes.json();
+  const valueRanges: Array<{ range?: string; values?: any[][] }> = batchData.valueRanges || [];
+  const masterValues: any[][] = valueRanges[0]?.values || [];
+  const budgetValues: any[][] = valueRanges[1]?.values || [];
+  const historyValues: any[][] = valueRanges[2]?.values || [];
+
+  const parsedMaster = parseCaseMasterSheetRows(masterValues);
+  const budgets = parseBudgetMasterSheetRows(budgetValues);
+
+  // Merge chronological Case_History deletion markers from Sheet so deleted rows stay deleted unless re-created later
+  const deletedCaseNumbers = new Set<string>(parsedMaster.deletedCaseNumbers);
+  const historyStart =
+    historyValues.length > 0 && String(historyValues[0]?.[4] || '').trim() === '採購案號' ? 1 : 0;
+  const lastSheetActionByNum = new Map<string, string>();
+  for (let i = historyStart; i < historyValues.length; i++) {
+    const actionLabel = String(historyValues[i]?.[1] || '').trim();
+    const caseNumKey = normalizeSheetCaseKey(String(historyValues[i]?.[4] || ''));
+    if (caseNumKey && actionLabel) {
+      lastSheetActionByNum.set(caseNumKey, actionLabel);
+    }
+  }
+  for (const [k, actionLabel] of lastSheetActionByNum.entries()) {
+    if (actionLabel.includes('刪除')) {
+      deletedCaseNumbers.add(k);
+    }
+  }
+
+  return {
+    spreadsheetId,
+    spreadsheetUrl,
+    caseMasterRows: parsedMaster.rows,
+    budgets,
+    deletedCaseNumbers,
+    explicitDeletedCaseNumbers: parsedMaster.deletedCaseNumbers,
+    createdMissingTabs: createdTabs
+  };
+}
+
+const STAGE_PROGRESSION_ORDER: StageId[] = [
+  'stage_1_prep',
+  'stage_2_tender',
+  'stage_3_award',
+  'stage_4_execution',
+  'stage_5_acceptance'
+];
+
+function isAutoRecoveredPlaceholderMemo(memo?: string): boolean {
+  const clean = String(memo || '').trim();
+  return (
+    clean.includes('自動掃描還原') ||
+    clean.includes('從個人 Google Drive 案件資料夾匯入')
+  );
+}
+
+function scoreCaseSurvivorPriority(c: ProcurementCase): number {
+  let score = 0;
+  const normalizedNum = normalizeSheetCaseNumberText(c.caseNumber);
+  if (c.caseNumber.trim() === normalizedNum && !/^0\d{2,3}[-/]/.test(c.caseNumber.trim())) {
+    score += 50;
+  }
+  if (!c.id.startsWith('case-0')) score += 100;
+  if (!isAutoRecoveredPlaceholderMemo(c.memo)) score += 40;
+  if (c.driveRootFolderId) score += 25;
+  if ((c.budgetAmount || 0) > 0) score += 20;
+  if (c.budgetItemId) score += 15;
+  if ((c.awardAmount || 0) > 0) score += 10;
+  const completedOrVerified = (c.nodes || []).filter(
+    (n) => n.status === 'completed' || Boolean(n.driveVerifiedAt)
+  ).length;
+  score += completedOrVerified * 2;
+  return score;
+}
+
+function mergeDuplicateCaseGroup(group: ProcurementCase[]): ProcurementCase {
+  const sortedByPriority = [...group].sort(
+    (a, b) => scoreCaseSurvivorPriority(b) - scoreCaseSurvivorPriority(a)
+  );
+  const base = sortedByPriority[0];
+  const normalizedCaseNumber =
+    normalizeSheetCaseNumberText(
+      sortedByPriority.find((c) => !/^0\d{2,3}[-/]/.test(c.caseNumber.trim()))?.caseNumber ||
+        base.caseNumber
+    ) || base.caseNumber;
+
+  const bestCaseName =
+    sortedByPriority
+      .map((c) => c.caseName?.trim() || '')
+      .filter((name) => Boolean(name) && normalizeSheetCaseKey(name) !== normalizeSheetCaseKey(normalizedCaseNumber))
+      .sort((a, b) => b.length - a.length)[0] ||
+    base.caseName ||
+    normalizedCaseNumber;
+
+  const budgetCandidate = sortedByPriority.find((c) => (c.budgetAmount || 0) > 0) || base;
+  const linkedBudgetCandidate = sortedByPriority.find((c) => Boolean(c.budgetItemId));
+  const budgetCodeCandidate = sortedByPriority.find((c) => Boolean(c.budgetCode?.trim()));
+  const awardCandidate = sortedByPriority.find((c) => typeof c.awardAmount === 'number');
+  const folderCandidate = sortedByPriority.find((c) => Boolean(c.driveRootFolderId));
+  const sheetCandidate = sortedByPriority.find((c) => Boolean(c.spreadsheetId));
+  const contractorCandidate = sortedByPriority.find((c) => Boolean(c.contractorName?.trim()));
+  const contactCandidate = sortedByPriority.find((c) => Boolean(c.contractorContact?.trim()));
+  const contractorEmailCandidate = sortedByPriority.find((c) => Boolean(c.contractorEmail?.trim()));
+  const installmentCandidate = sortedByPriority.find((c) => (c.installments?.length || 0) > 0);
+  const followOnCandidate = sortedByPriority.find((c) => Boolean(c.followOnExpansion?.enabled));
+
+  const nonPlaceholderEmailCandidate = sortedByPriority.find((c) => {
+    const email = normalizeEmail(c.assignedToEmail);
+    return Boolean(email) && email !== 'jasondog83@gmail.com';
+  });
+  const anyAssignedCandidate =
+    nonPlaceholderEmailCandidate ||
+    sortedByPriority.find((c) => Boolean(normalizeEmail(c.assignedToEmail))) ||
+    base;
+  const creatorCandidate =
+    sortedByPriority.find((c) => Boolean(normalizeEmail(c.createdByEmail)) && normalizeEmail(c.createdByEmail) !== 'jasondog83@gmail.com') ||
+    sortedByPriority.find((c) => Boolean(normalizeEmail(c.createdByEmail))) ||
+    base;
+
+  const meaningfulMemo = sortedByPriority
+    .map((c) => c.memo?.trim() || '')
+    .find((m) => Boolean(m) && !isAutoRecoveredPlaceholderMemo(m));
+  const resolvedBudgetAmount = budgetCandidate.budgetAmount || 0;
+  const resolvedMemo =
+    meaningfulMemo ||
+    (resolvedBudgetAmount > 0 ? undefined : base.memo);
+
+  let highestStageIdx = Math.max(0, STAGE_PROGRESSION_ORDER.indexOf(base.currentStageId));
+  for (const item of sortedByPriority) {
+    const idx = STAGE_PROGRESSION_ORDER.indexOf(item.currentStageId);
+    if (idx > highestStageIdx) highestStageIdx = idx;
+  }
+  const highestStageId = STAGE_PROGRESSION_ORDER[highestStageIdx] || base.currentStageId;
+  const highestStageDef = STAGES.find((s) => s.id === highestStageId);
+
+  const mergedNodes = (base.nodes || []).map((baseNode) => {
+    let bestNode = baseNode;
+    for (const candidate of sortedByPriority.slice(1)) {
+      const peer = candidate.nodes?.find((n) => n.code === baseNode.code);
+      if (!peer) continue;
+      const peerBetter =
+        (peer.status === 'completed' && bestNode.status !== 'completed') ||
+        (Boolean(peer.driveVerifiedAt) && !bestNode.driveVerifiedAt) ||
+        (Boolean(peer.actualDate) && !bestNode.actualDate) ||
+        (Boolean(peer.driveMatchedFileName) && !bestNode.driveMatchedFileName);
+      if (peerBetter) {
+        bestNode = {
+          ...bestNode,
+          ...peer,
+          notes: peer.notes || bestNode.notes
+        };
+      } else if (!bestNode.notes && peer.notes) {
+        bestNode = { ...bestNode, notes: peer.notes };
+      }
+    }
+    return bestNode;
+  });
+
+  const earliestCreatedAt =
+    sortedByPriority
+      .map((c) => c.createdAt)
+      .filter(Boolean)
+      .sort()[0] || base.createdAt;
+
+  return recalculateCase({
+    ...base,
+    fiscalYear:
+      sortedByPriority.find((c) => c.fiscalYear && c.fiscalYear >= 90 && c.fiscalYear <= 250)
+        ?.fiscalYear || base.fiscalYear,
+    caseNumber: normalizedCaseNumber,
+    caseName: bestCaseName,
+    budgetAmount: resolvedBudgetAmount,
+    budgetItemId: linkedBudgetCandidate?.budgetItemId || base.budgetItemId,
+    budgetCode:
+      linkedBudgetCandidate?.budgetCode ||
+      budgetCodeCandidate?.budgetCode ||
+      base.budgetCode,
+    awardAmount: awardCandidate?.awardAmount,
+    contractorName: contractorCandidate?.contractorName || base.contractorName,
+    contractorContact: contactCandidate?.contractorContact || base.contractorContact,
+    contractorEmail: contractorEmailCandidate?.contractorEmail || base.contractorEmail,
+    driveRootFolderId: folderCandidate?.driveRootFolderId || base.driveRootFolderId,
+    driveRootFolderUrl: folderCandidate?.driveRootFolderUrl || base.driveRootFolderUrl,
+    spreadsheetId: sheetCandidate?.spreadsheetId || base.spreadsheetId,
+    spreadsheetUrl: sheetCandidate?.spreadsheetUrl || base.spreadsheetUrl,
+    installments: installmentCandidate?.installments || base.installments,
+    paymentFrequency:
+      sortedByPriority.find((c) => c.paymentFrequency && c.paymentFrequency !== 'once')
+        ?.paymentFrequency || base.paymentFrequency,
+    contractStartDate:
+      sortedByPriority.find((c) => Boolean(c.contractStartDate))?.contractStartDate ||
+      base.contractStartDate,
+    contractEndDate:
+      sortedByPriority.find((c) => Boolean(c.contractEndDate))?.contractEndDate ||
+      base.contractEndDate,
+    followOnExpansion: followOnCandidate?.followOnExpansion || base.followOnExpansion,
+    hasFollowOnExpansion: Boolean(followOnCandidate || base.hasFollowOnExpansion),
+    assignedToEmail: anyAssignedCandidate.assignedToEmail || base.assignedToEmail,
+    assignedToName: anyAssignedCandidate.assignedToName || base.assignedToName,
+    createdByUid: creatorCandidate.createdByUid || base.createdByUid,
+    createdByEmail: creatorCandidate.createdByEmail || base.createdByEmail,
+    createdByName: creatorCandidate.createdByName || base.createdByName,
+    currentStageId: highestStageId,
+    currentStageName: highestStageDef?.name || base.currentStageName,
+    nodes: mergedNodes,
+    memo: resolvedMemo,
+    createdAt: earliestCreatedAt,
+    updatedAt: new Date().toISOString()
+  });
+}
+
+/**
+ * 自動偵測並合併因 Google Sheets 日期自動轉型（如 `116-08-01` vs `0116-08-01`）
+ * 或相同 Drive 資料夾連結而拆成兩張的重複採購案，保留預算綁定與雲端目錄關聯。
+ */
+export function deduplicateDateCoercedCases(cases: ProcurementCase[]): {
+  cases: ProcurementCase[];
+  mergedCount: number;
+  removedDuplicateIds: string[];
+  updatedSurvivingIds: string[];
+} {
+  if (!cases || cases.length === 0) {
+    return { cases: [], mergedCount: 0, removedDuplicateIds: [], updatedSurvivingIds: [] };
+  }
+
+  const groupIndexByKey = new Map<string, number>();
+  const groupIndexByFolder = new Map<string, number>();
+  const groups: ProcurementCase[][] = [];
+
+  for (const c of cases) {
+    const key = normalizeSheetCaseKey(c.caseNumber);
+    const folderId = c.driveRootFolderId?.trim() || '';
+    let matchedIdx = key ? groupIndexByKey.get(key) : undefined;
+    if (matchedIdx === undefined && folderId) {
+      matchedIdx = groupIndexByFolder.get(folderId);
+    }
+    if (matchedIdx === undefined) {
+      matchedIdx = groups.length;
+      groups.push([c]);
+    } else {
+      groups[matchedIdx].push(c);
+    }
+    if (key && !groupIndexByKey.has(key)) groupIndexByKey.set(key, matchedIdx);
+    if (folderId && !groupIndexByFolder.has(folderId)) groupIndexByFolder.set(folderId, matchedIdx);
+  }
+
+  const nextCases: ProcurementCase[] = [];
+  const removedDuplicateIds: string[] = [];
+  const updatedSurvivingIds: string[] = [];
+
+  for (const group of groups) {
+    if (group.length === 1) {
+      const single = group[0];
+      const canonicalNo = normalizeSheetCaseNumberText(single.caseNumber);
+      if (canonicalNo && canonicalNo !== single.caseNumber) {
+        const fixed = recalculateCase({
+          ...single,
+          caseNumber: canonicalNo,
+          updatedAt: new Date().toISOString()
+        });
+        nextCases.push(fixed);
+        updatedSurvivingIds.push(fixed.id);
+      } else {
+        nextCases.push(single);
+      }
+      continue;
+    }
+
+    const merged = mergeDuplicateCaseGroup(group);
+    nextCases.push(merged);
+    updatedSurvivingIds.push(merged.id);
+    for (const item of group) {
+      if (item.id !== merged.id) {
+        removedDuplicateIds.push(item.id);
+      }
+    }
+  }
+
+  return {
+    cases: nextCases,
+    mergedCount: removedDuplicateIds.length,
+    removedDuplicateIds,
+    updatedSurvivingIds
+  };
+}
+
+/**
+ * 將 Google Sheet 總控庫的 Case_Master 與 Budget_Master 與系統現況做雙向合併，
+ * 補齊 Firestore / App 尚缺之 Sheet 案件並更新非髒寫中的主檔欄位，保留 22 節點與核銷明細。
+ */
+export function reconcileSheetCaseMasterWithAppCases(params: {
+  sheetSnapshot: SheetMasterSnapshot;
+  currentCases: ProcurementCase[];
+  currentBudgets: BudgetItem[];
+  caseHistory: CaseHistoryEntry[];
+  dirtyCaseIds?: Set<string>;
+  deletedCaseIds?: Set<string>;
+  fallbackActor?: { uid?: string; email?: string; name?: string };
+}): {
+  mergedCases: ProcurementCase[];
+  mergedBudgets: BudgetItem[];
+  addedFromSheetCount: number;
+  updatedFromSheetCount: number;
+  addedBudgetsCount: number;
+  modifiedCaseIds: string[];
+  removedDuplicateIds: string[];
+} {
+  const {
+    sheetSnapshot,
+    currentCases,
+    currentBudgets,
+    caseHistory,
+    dirtyCaseIds,
+    deletedCaseIds,
+    fallbackActor
+  } = params;
+
+  // 1. Merge Budget_Master rows first so Case_Master rows can resolve budgetItemId
+  const seenBudgetIds = new Set(currentBudgets.map((b) => b.id));
+  const seenBudgetCodes = new Set(
+    currentBudgets.map((b) => `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`)
+  );
+  const newBudgets: BudgetItem[] = [];
+  for (const sb of sheetSnapshot.budgets) {
+    const codeKey = `${sb.fiscalYear || ''}::${String(sb.budgetCode || '').trim()}`;
+    if (seenBudgetIds.has(sb.id) || seenBudgetCodes.has(codeKey)) continue;
+    seenBudgetIds.add(sb.id);
+    seenBudgetCodes.add(codeKey);
+    newBudgets.push(sb);
+  }
+  const mergedBudgets = newBudgets.length > 0 ? [...currentBudgets, ...newBudgets] : currentBudgets;
+
+  const findMatchingBudget = (fiscalYear: number, budgetCode?: string): BudgetItem | undefined => {
+    const cleanCode = String(budgetCode || '').trim();
+    if (!cleanCode) return undefined;
+    return (
+      mergedBudgets.find(
+        (b) => String(b.budgetCode || '').trim() === cleanCode && b.fiscalYear === fiscalYear
+      ) || mergedBudgets.find((b) => String(b.budgetCode || '').trim() === cleanCode)
+    );
+  };
+
+  // 2. Build app-side deletion keys chronologically from Case_History, preserving active Case_Master rows
+  const activeMasterRowKeys = new Set<string>(
+    sheetSnapshot.caseMasterRows
+      .map((r) => normalizeSheetCaseKey(r.caseNumber))
+      .filter(Boolean)
+  );
+  const explicitDeletedSet =
+    sheetSnapshot.explicitDeletedCaseNumbers || sheetSnapshot.deletedCaseNumbers;
+  const lastHistoryAction = new Map<string, CaseHistoryEntry['action']>();
+  const sortedHistory = [...caseHistory].sort(
+    (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime()
+  );
+  for (const h of sortedHistory) {
+    const key = normalizeSheetCaseKey(h.caseNumber);
+    if (key) lastHistoryAction.set(key, h.action);
+  }
+  const blockedDeletedKeys = new Set<string>(explicitDeletedSet);
+  for (const [k, act] of lastHistoryAction.entries()) {
+    if (act === 'deleted' && !activeMasterRowKeys.has(k)) {
+      blockedDeletedKeys.add(k);
+    }
+  }
+
+  const dedupedInitial = deduplicateDateCoercedCases(currentCases);
+  const nextCases = [...dedupedInitial.cases];
+  const caseIndexByNum = new Map<string, number>();
+  nextCases.forEach((c, idx) => {
+    const k = normalizeSheetCaseKey(c.caseNumber);
+    if (k && !caseIndexByNum.has(k)) caseIndexByNum.set(k, idx);
+  });
+
+  const nowIso = new Date().toISOString();
+  let addedFromSheetCount = 0;
+  let updatedFromSheetCount = dedupedInitial.updatedSurvivingIds.length;
+  const modifiedCaseIds: string[] = [...dedupedInitial.updatedSurvivingIds];
+  const removedDuplicateIds: string[] = [...dedupedInitial.removedDuplicateIds];
+
+  for (const row of sheetSnapshot.caseMasterRows) {
+    const key = normalizeSheetCaseKey(row.caseNumber);
+    if (!key) continue;
+
+    const existingIdx = caseIndexByNum.get(key);
+    const fiscalYear =
+      row.fiscalYear || extractFiscalYearFromCaseNumber(row.caseNumber, 116);
+    const matchedBudget = findMatchingBudget(fiscalYear, row.budgetCode);
+
+    if (existingIdx !== undefined) {
+      const existing = nextCases[existingIdx];
+      if (deletedCaseIds?.has(existing.id)) continue;
+      if (dirtyCaseIds?.has(existing.id)) continue;
+
+      let changed = false;
+      const updated: ProcurementCase = { ...existing };
+
+      if (row.caseName && row.caseName !== existing.caseName) {
+        updated.caseName = row.caseName;
+        changed = true;
+      }
+      if (row.fiscalYear && row.fiscalYear !== existing.fiscalYear) {
+        updated.fiscalYear = row.fiscalYear;
+        changed = true;
+      }
+      if (row.category && row.category !== existing.category) {
+        updated.category = row.category;
+        changed = true;
+      }
+      if (
+        typeof row.budgetAmount === 'number' &&
+        row.budgetAmount >= 0 &&
+        row.budgetAmount !== existing.budgetAmount
+      ) {
+        updated.budgetAmount = row.budgetAmount;
+        changed = true;
+      }
+      if (
+        typeof row.awardAmount === 'number' &&
+        row.awardAmount !== existing.awardAmount
+      ) {
+        updated.awardAmount = row.awardAmount;
+        changed = true;
+      }
+      if (row.contractorName && !existing.contractorName) {
+        updated.contractorName = row.contractorName;
+        changed = true;
+      }
+      if (row.contractorContact && !existing.contractorContact) {
+        updated.contractorContact = row.contractorContact;
+        changed = true;
+      }
+      if (row.driveRootFolderId && !existing.driveRootFolderId) {
+        updated.driveRootFolderId = row.driveRootFolderId;
+        updated.driveRootFolderUrl = row.driveRootFolderUrl;
+        changed = true;
+      }
+      if (matchedBudget && existing.budgetItemId !== matchedBudget.id) {
+        updated.budgetItemId = matchedBudget.id;
+        updated.budgetCode = matchedBudget.budgetCode;
+        changed = true;
+      } else if (row.budgetCode && !existing.budgetCode) {
+        updated.budgetCode = row.budgetCode;
+        changed = true;
+      }
+      if (!existing.spreadsheetId) {
+        updated.spreadsheetId = sheetSnapshot.spreadsheetId;
+        updated.spreadsheetUrl = sheetSnapshot.spreadsheetUrl;
+        changed = true;
+      }
+      if (row.assignedToEmail && !existing.assignedToEmail) {
+        updated.assignedToEmail = row.assignedToEmail;
+        changed = true;
+      }
+      if (row.assignedToName && !existing.assignedToName) {
+        updated.assignedToName = row.assignedToName;
+        changed = true;
+      }
+      if (row.tenderMethod && !existing.tenderMethod) {
+        updated.tenderMethod = row.tenderMethod;
+        changed = true;
+      }
+      if (row.awardMethod && !existing.awardMethod) {
+        updated.awardMethod = row.awardMethod;
+        changed = true;
+      }
+      const mappedStageId = resolveStageIdFromSheetName(row.currentStageName);
+      const hasDriveVerifiedNodes = existing.nodes.some((n) => Boolean(n.driveVerifiedAt));
+      if (mappedStageId && !hasDriveVerifiedNodes && mappedStageId !== existing.currentStageId) {
+        updated.currentStageId = mappedStageId;
+        const stObj = STAGES.find((s) => s.id === mappedStageId);
+        if (stObj) updated.currentStageName = stObj.name;
+        changed = true;
+      }
+
+      if (changed) {
+        updated.updatedAt = nowIso;
+        nextCases[existingIdx] = recalculateCase(updated);
+        updatedFromSheetCount += 1;
+        modifiedCaseIds.push(updated.id);
+      }
+      continue;
+    }
+
+    // Skip cases known to be deleted in Case_History unless an active Sheet row isn't marked deleted in history
+    if (blockedDeletedKeys.has(key)) continue;
+
+    const newId = makeDeterministicSheetCaseId(row.caseNumber);
+    if (deletedCaseIds?.has(newId)) continue;
+
+    const stageId = resolveStageIdFromSheetName(row.currentStageName) || 'stage_1_prep';
+    const stageName = STAGES.find((s) => s.id === stageId)?.name || '1. 準備/需求簽核';
+    const tenderMethod = row.tenderMethod || '公開招標';
+    const awardMethod = row.awardMethod || '最低標';
+    const nodes = generateDefaultNodes(nowIso.slice(0, 10));
+
+    const assignedEmail =
+      normalizeEmail(row.assignedToEmail) || normalizeEmail(fallbackActor?.email) || undefined;
+    const assignedName =
+      row.assignedToName?.trim() ||
+      fallbackActor?.name?.trim() ||
+      (assignedEmail ? assignedEmail.split('@')[0] : undefined);
+    const creatorEmail = normalizeEmail(fallbackActor?.email) || assignedEmail || undefined;
+
+    const draftCase: ProcurementCase = recalculateCase({
+      id: newId,
+      fiscalYear,
+      caseNumber: row.caseNumber,
+      caseName: row.caseName || row.caseNumber,
+      category: row.category || '勞務',
+      budgetAmount: row.budgetAmount ?? 0,
+      awardAmount: row.awardAmount,
+      contractorName: row.contractorName,
+      contractorContact: row.contractorContact,
+      tenderMethod,
+      awardMethod,
+      currentStageId: stageId,
+      currentStageName: stageName,
+      progressPercentage: 0,
+      nodes,
+      budgetItemId: matchedBudget?.id,
+      budgetCode: matchedBudget?.budgetCode || row.budgetCode,
+      driveRootFolderId: row.driveRootFolderId,
+      driveRootFolderUrl: row.driveRootFolderUrl,
+      spreadsheetId: sheetSnapshot.spreadsheetId,
+      spreadsheetUrl: sheetSnapshot.spreadsheetUrl,
+      createdByUid: fallbackActor?.uid,
+      createdByEmail: creatorEmail,
+      createdByName: fallbackActor?.name || assignedName,
+      assignedToEmail: assignedEmail,
+      assignedToName: assignedName,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    });
+
+    nextCases.push(draftCase);
+    caseIndexByNum.set(key, nextCases.length - 1);
+    addedFromSheetCount += 1;
+    modifiedCaseIds.push(draftCase.id);
+  }
+
+  const dedupedFinal = deduplicateDateCoercedCases(nextCases);
+  if (dedupedFinal.removedDuplicateIds.length > 0) {
+    removedDuplicateIds.push(...dedupedFinal.removedDuplicateIds);
+  }
+  if (dedupedFinal.updatedSurvivingIds.length > 0) {
+    modifiedCaseIds.push(...dedupedFinal.updatedSurvivingIds);
+  }
+
+  return {
+    mergedCases: dedupedFinal.cases,
+    mergedBudgets,
+    addedFromSheetCount,
+    updatedFromSheetCount,
+    addedBudgetsCount: newBudgets.length,
+    modifiedCaseIds: Array.from(new Set(modifiedCaseIds)),
+    removedDuplicateIds: Array.from(new Set(removedDuplicateIds))
+  };
+}
+
+/**
+ * 原地覆寫同步既有 Google Sheet 總控庫的六大工作表（Visual_Dashboard、Case_Master、Case_Timeline、Budget_Master、Payment_Reimbursement、Case_History）。
+ * - 若有遺失的工作表頁籤，會自動補建。
+ * - 寫入前先清除各頁籤舊資料殘留列，再以最新完整清單批次寫入。
+ * - 若授權過期或缺少編輯權限會明確拋錯，避免靜默失敗讓使用者誤以為寫入成功。
+ */
+export async function syncProcurementSpreadsheet(
+  spreadsheetId: string,
+  cases: ProcurementCase[],
+  accessToken: string,
+  budgets: BudgetItem[] = [],
+  caseHistory: CaseHistoryEntry[] = []
+): Promise<SheetSyncResult> {
+  if (!accessToken) throw new Error('缺少 Google 授權憑證');
+  if (!spreadsheetId) throw new Error('缺少 Google Sheet 試算表識別碼');
+
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const spreadsheetUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
+
+  // 1. 讀取目前試算表結構確認 6 個標準分頁是否存在（缺少則自動補建）
+  await ensureRequiredProcurementTabs(spreadsheetId, accessToken);
+
+  // 2. 先清空既有資料列，避免刪除案件後舊列殘留
+  const clearRanges = [
+    'Visual_Dashboard!A1:D24',
+    'Case_Master!A1:V',
+    'Case_Timeline!A1:M',
+    'Budget_Master!A1:R',
+    'Payment_Reimbursement!A1:O',
+    'Case_History!A1:O'
+  ];
+  const clearRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodedId}/values:batchClear`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ ranges: clearRanges })
+    }
+  );
+  if (!clearRes.ok) {
+    const err = await clearRes.json().catch(() => ({}));
+    throw buildSheetsApiError(
+      clearRes.status,
+      `清除 Google Sheet 舊資料列失敗: ${err.error?.message || clearRes.statusText}`
+    );
+  }
+
+  // 3. 原地批次寫入 6 個工作表最新完整資料
+  const updateRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodedId}/values:batchUpdate`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: [
+          {
+            range: 'Visual_Dashboard!A1:D24',
+            values: buildVisualDashboardValues()
+          },
+          {
+            range: 'Case_Master!A1:V',
+            values: buildCaseMasterSheetValues(cases, budgets)
+          },
+          {
+            range: 'Case_Timeline!A1:M',
+            values: buildCaseTimelineSheetValues(cases)
+          },
+          {
+            range: 'Budget_Master!A1:R',
+            values: buildBudgetMasterSheetValues(budgets, cases)
+          },
+          {
+            range: 'Payment_Reimbursement!A1:O',
+            values: buildPaymentReimbursementSheetValues(cases, budgets)
+          },
+          {
+            range: 'Case_History!A1:O',
+            values: buildCaseHistorySheetValues(caseHistory)
+          }
+        ]
+      })
+    }
+  );
+
+  if (!updateRes.ok) {
+    const err = await updateRes.json().catch(() => ({}));
+    throw buildSheetsApiError(
+      updateRes.status,
+      `寫入 Google Sheet 總控庫失敗: ${err.error?.message || updateRes.statusText}`
+    );
+  }
+
+  return {
+    spreadsheetId,
+    spreadsheetUrl,
+    syncedTabs: REQUIRED_PROCUREMENT_TABS.map((t) => t.title),
+    updatedAt: new Date().toISOString()
+  };
+}

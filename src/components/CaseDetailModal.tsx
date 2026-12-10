@@ -24,6 +24,7 @@ import {
   generateDefaultFollowOnMilestones,
   getDaysDiff
 } from '../services/procurementDefaults';
+import { normalizeEmail, WorkspaceMember } from '../services/permissions';
 import {
   computeBudgetSummary,
   computeCaseReimbursementStats,
@@ -49,6 +50,7 @@ import {
   Lock,
   Plus,
   Receipt,
+  Save,
   Sparkles,
   Trash2,
   UserCheck,
@@ -78,9 +80,19 @@ interface CaseDetailModalProps {
   ) => void;
   onUpdateFollowOnExpansion?: (caseId: string, info: FollowOnExpansionInfo) => void;
   onCreateFollowOnChild?: (caseItem: ProcurementCase) => void;
+  teamMembers?: WorkspaceMember[];
+  canAssignHandler?: boolean;
+  onUpdateCaseAssignee?: (
+    caseId: string,
+    assignedToEmail?: string,
+    assignedToName?: string
+  ) => void;
   canEditCase?: boolean;
   canDeleteCase?: boolean;
   canManageBilling?: boolean;
+  onSaveAndSyncChanges?: () => Promise<boolean> | boolean | void;
+  pendingDirtyCount?: number;
+  isCloudSyncing?: boolean;
 }
 
 const FREQUENCY_LABELS: Record<PaymentFrequency, string> = {
@@ -118,9 +130,15 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
   onUpdateCaseBilling,
   onUpdateFollowOnExpansion,
   onCreateFollowOnChild,
+  teamMembers = [],
+  canAssignHandler = false,
+  onUpdateCaseAssignee,
   canEditCase = true,
   canDeleteCase = true,
-  canManageBilling = true
+  canManageBilling = true,
+  onSaveAndSyncChanges,
+  pendingDirtyCount = 0,
+  isCloudSyncing = false
 }) => {
   const [activeTab, setActiveTab] = useState<'overview' | 'billing' | 'expansion'>(initialTab);
   const [frequencyInput, setFrequencyInput] = useState<PaymentFrequency>('once');
@@ -132,15 +150,28 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
     statutoryBasis: '政府採購法第22條第1項第7款',
     milestones: generateDefaultFollowOnMilestones()
   }));
+  const [hasSessionEdits, setHasSessionEdits] = useState(false);
+  const [showCloseConfirm, setShowCloseConfirm] = useState(false);
 
   const lastExpansionKeyRef = React.useRef<string>('');
+  const lastOpenedCaseIdRef = React.useRef<string>('');
+  const expansionBaselineRef = React.useRef<string>('');
+  const billingBaselineRef = React.useRef<string>('');
 
   useEffect(() => {
     if (!isOpen) {
       lastExpansionKeyRef.current = '';
+      lastOpenedCaseIdRef.current = '';
+      setHasSessionEdits(false);
+      setShowCloseConfirm(false);
       return;
     }
     if (isOpen && caseItem) {
+      if (lastOpenedCaseIdRef.current !== caseItem.id) {
+        lastOpenedCaseIdRef.current = caseItem.id;
+        setHasSessionEdits(false);
+        setShowCloseConfirm(false);
+      }
       const expansionKey = `${caseItem.id}::${initialTab}::${Boolean(caseItem.hasFollowOnExpansion)}::${JSON.stringify(
         caseItem.followOnExpansion || null
       )}`;
@@ -149,11 +180,19 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
       }
       lastExpansionKeyRef.current = expansionKey;
       setActiveTab(initialTab);
-      setFrequencyInput(caseItem.paymentFrequency || 'once');
-      setContractStartInput(caseItem.contractStartDate || caseItem.createdAt || formatDate(new Date()));
-      setContractEndInput(caseItem.contractEndDate || '');
+      const nextFreq = caseItem.paymentFrequency || 'once';
+      const nextStart = caseItem.contractStartDate || caseItem.createdAt || formatDate(new Date());
+      const nextEnd = caseItem.contractEndDate || '';
+      setFrequencyInput(nextFreq);
+      setContractStartInput(nextStart);
+      setContractEndInput(nextEnd);
+      billingBaselineRef.current = JSON.stringify({
+        frequencyInput: nextFreq,
+        contractStartInput: nextStart,
+        contractEndInput: nextEnd
+      });
       const existingFe = caseItem.followOnExpansion;
-      setExpansionDraft({
+      const initialDraft: FollowOnExpansionInfo = {
         enabled: Boolean(existingFe?.enabled || caseItem.hasFollowOnExpansion),
         status: existingFe?.status || 'planned',
         expansionNumber: existingFe?.expansionNumber || '',
@@ -166,11 +205,68 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
         milestones: existingFe?.milestones?.length
           ? existingFe.milestones.map((m) => ({ ...m }))
           : generateDefaultFollowOnMilestones(existingFe?.expansionPeriodStart || caseItem.contractEndDate, existingFe?.expansionPeriodEnd)
-      });
+      };
+      setExpansionDraft(initialDraft);
+      expansionBaselineRef.current = JSON.stringify(initialDraft);
     }
   }, [isOpen, caseItem?.id, initialTab, caseItem?.hasFollowOnExpansion, caseItem?.followOnExpansion]);
 
   if (!isOpen || !caseItem) return null;
+
+  const hasUnsavedExpansionDraft =
+    Boolean(expansionBaselineRef.current) &&
+    JSON.stringify(expansionDraft) !== expansionBaselineRef.current;
+  const hasUnsavedBillingInputs =
+    Boolean(billingBaselineRef.current) &&
+    JSON.stringify({ frequencyInput, contractStartInput, contractEndInput }) !==
+      billingBaselineRef.current;
+  const hasAnyUnsavedOrPendingChanges =
+    hasUnsavedExpansionDraft ||
+    hasUnsavedBillingInputs ||
+    hasSessionEdits ||
+    pendingDirtyCount > 0;
+
+  const handleExplicitSaveAndSync = async (closeAfter = false) => {
+    if (canEditCase && onUpdateFollowOnExpansion && hasUnsavedExpansionDraft) {
+      onUpdateFollowOnExpansion(caseItem.id, expansionDraft);
+      expansionBaselineRef.current = JSON.stringify(expansionDraft);
+      setHasSessionEdits(true);
+    }
+    if (canManageBilling && hasUnsavedBillingInputs) {
+      onUpdateCaseBilling(caseItem.id, {
+        paymentFrequency: frequencyInput,
+        contractStartDate: contractStartInput || undefined,
+        contractEndDate: contractEndInput || undefined,
+        installments: caseItem.installments
+      });
+      billingBaselineRef.current = JSON.stringify({
+        frequencyInput,
+        contractStartInput,
+        contractEndInput
+      });
+      setHasSessionEdits(true);
+    }
+    if (onSaveAndSyncChanges) {
+      const ok = await onSaveAndSyncChanges();
+      if (ok !== false) {
+        setHasSessionEdits(false);
+      }
+    } else {
+      setHasSessionEdits(false);
+    }
+    if (closeAfter) {
+      setShowCloseConfirm(false);
+      onClose();
+    }
+  };
+
+  const requestClose = () => {
+    if (hasAnyUnsavedOrPendingChanges) {
+      setShowCloseConfirm(true);
+      return;
+    }
+    onClose();
+  };
 
   const currentStageIdx = STAGES.findIndex(s => s.id === caseItem.currentStageId);
   const prevStage = currentStageIdx > 0 ? STAGES[currentStageIdx - 1] : undefined;
@@ -192,6 +288,12 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
       endDate: contractEndInput || undefined
     });
 
+    billingBaselineRef.current = JSON.stringify({
+      frequencyInput,
+      contractStartInput,
+      contractEndInput
+    });
+    setHasSessionEdits(true);
     onUpdateCaseBilling(caseItem.id, {
       paymentFrequency: frequencyInput,
       contractStartDate: contractStartInput || undefined,
@@ -211,6 +313,12 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
       return merged;
     });
 
+    billingBaselineRef.current = JSON.stringify({
+      frequencyInput,
+      contractStartInput,
+      contractEndInput
+    });
+    setHasSessionEdits(true);
     onUpdateCaseBilling(caseItem.id, {
       paymentFrequency: frequencyInput,
       contractStartDate: contractStartInput || undefined,
@@ -231,6 +339,7 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
       reimbursedAmount: 0,
       status: 'pending_review'
     };
+    setHasSessionEdits(true);
     onUpdateCaseBilling(caseItem.id, {
       installments: [...installments, newInst]
     });
@@ -238,6 +347,7 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
 
   // 刪除單期
   const handleDeleteInstallment = (instId: string) => {
+    setHasSessionEdits(true);
     onUpdateCaseBilling(caseItem.id, {
       installments: installments.filter(i => i.id !== instId)
     });
@@ -245,7 +355,7 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-xs">
-      <div className="bg-white rounded-2xl sm:rounded-3xl max-w-5xl w-full shadow-2xl border border-slate-200 overflow-hidden max-h-[92vh] flex flex-col">
+      <div className="relative bg-white rounded-2xl sm:rounded-3xl max-w-5xl w-full shadow-2xl border border-slate-200 overflow-hidden max-h-[92vh] flex flex-col">
         {/* Header */}
         <div className="p-4 sm:p-5 bg-linear-to-r from-slate-900 via-indigo-950 to-slate-900 text-white flex items-start sm:items-center justify-between gap-2 shrink-0">
           <div className="space-y-1 min-w-0">
@@ -295,12 +405,12 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
                   </span>
                 </>
               )}
-              {(caseItem.assignedToName || caseItem.createdByName) && (
+              {(caseItem.assignedToName || caseItem.assignedToEmail || caseItem.createdByName) && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="inline-flex items-center gap-1 text-sky-200 font-semibold">
                     <UserCheck className="w-3 h-3" />
-                    承辦：{caseItem.assignedToName || caseItem.createdByName}
+                    承辦：{caseItem.assignedToName || caseItem.assignedToEmail || caseItem.createdByName}
                   </span>
                 </>
               )}
@@ -309,7 +419,7 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             className="p-1.5 hover:bg-white/10 rounded-xl text-white/80 hover:text-white transition-colors shrink-0"
             aria-label="關閉視窗"
           >
@@ -438,6 +548,91 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* 承辦人員即時指派與歸屬設定 */}
+              <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-bold text-slate-800 flex items-center gap-1.5 text-xs">
+                    <UserCheck className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                    <span>本案負責承辦人員</span>
+                  </div>
+                  <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="font-semibold text-slate-900">
+                      {caseItem.assignedToName ||
+                        caseItem.assignedToEmail ||
+                        caseItem.createdByName ||
+                        '未指派（由建立者承辦）'}
+                    </span>
+                    {caseItem.assignedToEmail && (
+                      <span className="font-mono text-slate-500">({caseItem.assignedToEmail})</span>
+                    )}
+                    {caseItem.createdByName && (
+                      <span className="text-slate-400">
+                        · 原建案人：{caseItem.createdByName}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {canAssignHandler && onUpdateCaseAssignee && (
+                  <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                    {teamMembers.filter((m) => m.status === 'active').length > 0 ? (
+                      <select
+                        value={normalizeEmail(caseItem.assignedToEmail)}
+                        onChange={(e) => {
+                          const nextEmail = normalizeEmail(e.target.value);
+                          setHasSessionEdits(true);
+                          if (!nextEmail) {
+                            onUpdateCaseAssignee(caseItem.id, undefined, undefined);
+                            return;
+                          }
+                          const matched = teamMembers.find(
+                            (m) => m.status === 'active' && normalizeEmail(m.email) === nextEmail
+                          );
+                          onUpdateCaseAssignee(
+                            caseItem.id,
+                            nextEmail,
+                            matched?.displayName?.trim() || nextEmail.split('@')[0]
+                          );
+                        }}
+                        aria-label="切換本案負責承辦人員"
+                        className="px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 min-w-[220px]"
+                      >
+                        <option value="">-- 未指派（由建立者承辦）--</option>
+                        {normalizeEmail(caseItem.assignedToEmail) &&
+                          !teamMembers.some(
+                            (m) =>
+                              m.status === 'active' &&
+                              normalizeEmail(m.email) === normalizeEmail(caseItem.assignedToEmail)
+                          ) && (
+                            <option value={normalizeEmail(caseItem.assignedToEmail)}>
+                              {caseItem.assignedToName || normalizeEmail(caseItem.assignedToEmail)}（
+                              {normalizeEmail(caseItem.assignedToEmail)}）
+                            </option>
+                          )}
+                        {teamMembers
+                          .filter((m) => m.status === 'active')
+                          .map((m) => {
+                            const norm = normalizeEmail(m.email);
+                            return (
+                              <option key={m.id} value={norm}>
+                                改派承辦：{m.displayName || norm}（{norm}）
+                              </option>
+                            );
+                          })}
+                      </select>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onEditCase(caseItem)}
+                        className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 rounded-xl text-xs font-bold"
+                      >
+                        編輯指派承辦人
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
 
               {/* Contractor & Drive Folder Section */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1051,7 +1246,11 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
                   {canEditCase && onUpdateFollowOnExpansion && (
                     <button
                       type="button"
-                      onClick={() => onUpdateFollowOnExpansion(caseItem.id, expansionDraft)}
+                      onClick={() => {
+                        onUpdateFollowOnExpansion(caseItem.id, expansionDraft);
+                        expansionBaselineRef.current = JSON.stringify(expansionDraft);
+                        setHasSessionEdits(true);
+                      }}
                       className="px-3.5 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-xl font-bold text-xs whitespace-nowrap"
                     >
                       儲存後續擴充設定與期程
@@ -1389,15 +1588,79 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
               </button>
             )}
 
+            {(onSaveAndSyncChanges || hasAnyUnsavedOrPendingChanges) && (
+              <button
+                type="button"
+                disabled={isCloudSyncing}
+                onClick={() => void handleExplicitSaveAndSync(false)}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-colors disabled:opacity-60 ${
+                  hasAnyUnsavedOrPendingChanges
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+                    : 'bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800'
+                }`}
+                title="立即存儲本案所有分頁變更並同步至團隊雲端資料庫"
+              >
+                {isCloudSyncing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                <span>{isCloudSyncing ? '變更存儲中...' : '變更存儲'}</span>
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={onClose}
+              onClick={requestClose}
               className="px-4 py-2 bg-slate-900 text-white rounded-xl text-xs font-bold hover:bg-slate-800 transition-colors"
             >
               關閉
             </button>
           </div>
         </div>
+
+        {showCloseConfirm && (
+          <div className="absolute inset-0 z-20 bg-slate-900/55 backdrop-blur-2xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+              <div className="space-y-1.5">
+                <h4 className="font-bold text-sm text-slate-900">離開前是否先存儲並同步變更？</h4>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {hasUnsavedExpansionDraft || hasUnsavedBillingInputs
+                    ? '偵測到您於「履約分期」或「後續擴充」分頁有尚未存儲之草稿修改，建議先存儲並同步至團隊雲端再離開。'
+                    : '本案尚有剛編輯完成或待送出之變更，是否立即執行「變更存儲」並同步至團隊雲端後再關閉？'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setShowCloseConfirm(false)}
+                  className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold"
+                >
+                  留在視窗檢視
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCloseConfirm(false);
+                    onClose();
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold"
+                >
+                  不儲存直接關閉
+                </button>
+                <button
+                  type="button"
+                  disabled={isCloudSyncing}
+                  onClick={() => void handleExplicitSaveAndSync(true)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs disabled:opacity-60"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{isCloudSyncing ? '存儲同步中...' : '變更存儲並關閉'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

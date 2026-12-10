@@ -38,6 +38,7 @@ import {
   evaluateProcurementNodeRules,
   inferSuggestedLawFlags
 } from '../services/procurementRulesEngine';
+import { normalizeSheetCaseNumberText } from '../services/googleSheetsService';
 import {
   AlertCircle,
   AlertTriangle,
@@ -49,6 +50,7 @@ import {
   Info,
   Plus,
   RotateCcw,
+  Save,
   Scale,
   Sparkles,
   UserCheck,
@@ -151,6 +153,11 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
   const initializedKeyRef = useRef<string | null>(null);
   // 防止快速連點或雙重 Enter 觸發重複建案與重複建立 Drive 資料夾
   const isSubmittingRef = useRef<boolean>(false);
+  // 離開前防呆：追蹤開啟時之欄位基準快照與關閉確認對話框狀態
+  const baselineSnapshotRef = useRef<string | null>(null);
+  const pendingBaselineSessionRef = useRef<string | null>(null);
+  const [showCloseConfirm, setShowCloseConfirm] = useState<boolean>(false);
+  const [formError, setFormError] = useState<string>('');
 
   const activeMembers = useMemo(
     () => teamMembers.filter(m => m.status === 'active'),
@@ -205,12 +212,33 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
     [category, budgetAmount, tenderMethod, awardMethod, noReservePrice, hasPreInspection, paymentFrequency]
   );
 
+  const computeNextSequentialCaseNumber = (
+    yr: number,
+    existingCases: ProcurementCase[],
+    suffix = ''
+  ): string => {
+    const yearPrefix = `${yr}-08-`;
+    const usedNumbers = new Set(
+      existingCases
+        .map((c) => normalizeSheetCaseNumberText(c.caseNumber).toLowerCase())
+        .filter(Boolean)
+    );
+    let seq =
+      existingCases.filter((c) =>
+        normalizeSheetCaseNumberText(c.caseNumber).startsWith(yearPrefix)
+      ).length + 1;
+    while (
+      usedNumbers.has(`${yearPrefix}${String(seq).padStart(2, '0')}${suffix}`.toLowerCase())
+    ) {
+      seq += 1;
+    }
+    return `${yearPrefix}${String(seq).padStart(2, '0')}${suffix}`;
+  };
+
   const applySourceCasePrefill = (source: ProcurementCase, mode: 'carryover' | 'follow_on') => {
     const todayStr = formatDate(new Date());
     const srcYear = source.fiscalYear || extractFiscalYearFromCaseNumber(source.caseNumber, defaultFiscalYear - 1);
     const targetYr = Math.max(defaultFiscalYear || srcYear + 1, srcYear + 1);
-    const yearPrefix = `${targetYr}-08-`;
-    const existingSeq = allCases.filter(c => c.caseNumber.startsWith(yearPrefix)).length + 1;
     const billingStats = source.installments?.length
       ? source.installments.reduce((acc, i) => acc + (i.reimbursedAmount || 0), 0)
       : 0;
@@ -251,7 +279,7 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
       const expEnd = source.followOnExpansion?.expansionPeriodEnd || `${targetYr + 1911}-12-31`;
       setCaseNumber(
         source.followOnExpansion?.expansionNumber?.trim() ||
-          `${yearPrefix}${String(existingSeq).padStart(2, '0')}-擴`
+          computeNextSequentialCaseNumber(targetYr, allCases, '-擴')
       );
       setCaseName(`${source.caseName}（後續擴充案）`);
       setBudgetAmount(expAmt);
@@ -281,7 +309,7 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
       setShowFollowOnPanel(false);
     } else {
       hasUserChangedLawRef.current = false;
-      setCaseNumber(`${yearPrefix}${String(existingSeq).padStart(2, '0')}`);
+      setCaseNumber(computeNextSequentialCaseNumber(targetYr, allCases));
       setCaseName(source.caseName.includes('跨年度') ? source.caseName : `${source.caseName}（跨年度續辦）`);
       setBudgetAmount(remainingBudget > 0 ? remainingBudget : source.budgetAmount);
       setAwardAmount(source.awardAmount);
@@ -327,6 +355,10 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
     isSubmittingRef.current = false;
     if (!isOpen) {
       initializedKeyRef.current = null;
+      baselineSnapshotRef.current = null;
+      pendingBaselineSessionRef.current = null;
+      setShowCloseConfirm(false);
+      setFormError('');
       return;
     }
 
@@ -340,6 +372,10 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
 
     if (initializedKeyRef.current === sessionKey) return;
     initializedKeyRef.current = sessionKey;
+    baselineSnapshotRef.current = null;
+    pendingBaselineSessionRef.current = sessionKey;
+    setShowCloseConfirm(false);
+    setFormError('');
 
     hasUserChangedLawRef.current = false;
     setManualOverrides(new Set());
@@ -385,8 +421,16 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
       setAutoGenerateSchedule(false);
       setAutoCreateDriveFolder(false);
       setMemo(editingCase.memo || '');
-      setAssignedToEmail(editingCase.assignedToEmail || '');
-      setAssignedToName(editingCase.assignedToName || '');
+      const initAssignedEmail = normalizeEmail(editingCase.assignedToEmail);
+      const matchedEditingMember = initAssignedEmail
+        ? activeMembers.find((m) => normalizeEmail(m.email) === initAssignedEmail)
+        : undefined;
+      setAssignedToEmail(initAssignedEmail);
+      setAssignedToName(
+        editingCase.assignedToName?.trim() ||
+          matchedEditingMember?.displayName?.trim() ||
+          (initAssignedEmail ? initAssignedEmail.split('@')[0] : '')
+      );
       setNodes(editingCase.nodes);
       setIsCarryover(Boolean(editingCase.isCarryover));
       setSourceFiscalYear(editingCase.sourceFiscalYear);
@@ -415,9 +459,7 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
     } else if (prefillBudget) {
       const todayStr = formatDate(new Date());
       const yr = prefillBudget.fiscalYear || 116;
-      const yearPrefix = `${yr}-08-`;
-      const existingSeq = allCases.filter(c => c.caseNumber.startsWith(yearPrefix)).length + 1;
-      const nextNum = `${yearPrefix}${String(existingSeq).padStart(2, '0')}`;
+      const nextNum = computeNextSequentialCaseNumber(yr, allCases);
       const avail = prefillBudget.approvedAmount + (prefillBudget.adjustedAmount || 0);
       const suggestedFreq: PaymentFrequency =
         prefillBudget.unit === '月'
@@ -496,8 +538,6 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
     } else {
       const todayStr = formatDate(new Date());
       const yr = defaultFiscalYear || 116;
-      const yearPrefix = `${yr}-08-`;
-      const existingSeq = allCases.filter(c => c.caseNumber.startsWith(yearPrefix)).length + 1;
       const firstBudget = budgets.find(b => b.fiscalYear === yr) || budgets[0];
       const initBudgetAmt = firstBudget?.approvedAmount || 1500000;
       const initTender =
@@ -523,7 +563,7 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
         paymentFrequency: 'quarterly'
       });
 
-      setCaseNumber(`${yearPrefix}${String(existingSeq).padStart(2, '0')}`);
+      setCaseNumber(computeNextSequentialCaseNumber(yr, allCases));
       setCaseName('');
       setCategory('勞務');
       setFiscalYear(yr);
@@ -578,6 +618,112 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
       })
     );
   }, [lawEvaluation, isOpen, editingCase, manualOverrides]);
+
+  const currentFormSnapshot = useMemo(
+    () =>
+      JSON.stringify({
+        caseNumber,
+        caseName,
+        category,
+        fiscalYear,
+        budgetItemId,
+        budgetAmount,
+        awardAmount: awardAmount ?? null,
+        tenderMethod,
+        awardMethod,
+        noReservePrice,
+        hasPreInspection,
+        contractorName,
+        contractorContact,
+        contractorEmail,
+        startDate,
+        contractStartDate,
+        contractEndDate,
+        paymentFrequency,
+        autoGenerateSchedule,
+        autoCreateDriveFolder,
+        memo,
+        assignedToEmail: normalizeEmail(assignedToEmail),
+        assignedToName,
+        isCarryover,
+        parentCaseId: parentCaseId || '',
+        followOnEnabled,
+        followOnStatus,
+        followOnExpansionNumber,
+        followOnStatutoryBasis,
+        followOnMaxAmount: followOnMaxAmount ?? null,
+        followOnAmount: followOnAmount ?? null,
+        followOnStart,
+        followOnEnd,
+        followOnNotes,
+        followOnMilestones: followOnMilestones.map((m) => ({
+          code: m.code,
+          targetDate: m.targetDate,
+          isEnabled: m.isEnabled !== false
+        })),
+        nodes: nodes.map((n) => ({ code: n.code, isEnabled: n.isEnabled }))
+      }),
+    [
+      caseNumber,
+      caseName,
+      category,
+      fiscalYear,
+      budgetItemId,
+      budgetAmount,
+      awardAmount,
+      tenderMethod,
+      awardMethod,
+      noReservePrice,
+      hasPreInspection,
+      contractorName,
+      contractorContact,
+      contractorEmail,
+      startDate,
+      contractStartDate,
+      contractEndDate,
+      paymentFrequency,
+      autoGenerateSchedule,
+      autoCreateDriveFolder,
+      memo,
+      assignedToEmail,
+      assignedToName,
+      isCarryover,
+      parentCaseId,
+      followOnEnabled,
+      followOnStatus,
+      followOnExpansionNumber,
+      followOnStatutoryBasis,
+      followOnMaxAmount,
+      followOnAmount,
+      followOnStart,
+      followOnEnd,
+      followOnNotes,
+      followOnMilestones,
+      nodes
+    ]
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (pendingBaselineSessionRef.current) {
+      baselineSnapshotRef.current = currentFormSnapshot;
+      pendingBaselineSessionRef.current = null;
+    }
+  }, [isOpen, currentFormSnapshot]);
+
+  const isFormDirty = Boolean(
+    isOpen &&
+      baselineSnapshotRef.current !== null &&
+      currentFormSnapshot !== baselineSnapshotRef.current
+  );
+
+  const requestClose = () => {
+    if (isFormDirty) {
+      setShowCloseConfirm(true);
+      return;
+    }
+    onClose();
+  };
 
   if (!isOpen) return null;
 
@@ -686,14 +832,15 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
     );
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const commitCaseSave = (): boolean => {
     if (isSubmittingRef.current) {
-      return;
+      return false;
     }
     if (!caseName.trim()) {
-      return;
+      setFormError('請填寫「採購名稱」後再儲存變更。');
+      return false;
     }
+    setFormError('');
     isSubmittingRef.current = true;
 
     const caseId = editingCase
@@ -770,10 +917,26 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
       createdByName: editingCase ? editingCase.createdByName : (currentAccess?.currentName || undefined),
       assignedToEmail: canAssignHandler
         ? normalizeEmail(assignedToEmail) || undefined
-        : editingCase?.assignedToEmail,
+        : editingCase
+        ? editingCase.assignedToEmail
+        : normalizeEmail(currentAccess?.currentEmail) || undefined,
       assignedToName: canAssignHandler
-        ? assignedToName.trim() || undefined
-        : editingCase?.assignedToName,
+        ? (() => {
+            const normEmail = normalizeEmail(assignedToEmail);
+            if (!normEmail) return undefined;
+            const matched = activeMembers.find((m) => normalizeEmail(m.email) === normEmail);
+            return (
+              assignedToName.trim() ||
+              matched?.displayName?.trim() ||
+              normEmail.split('@')[0]
+            );
+          })()
+        : editingCase
+        ? editingCase.assignedToName
+        : currentAccess?.currentName?.trim() ||
+          (normalizeEmail(currentAccess?.currentEmail)
+            ? normalizeEmail(currentAccess?.currentEmail).split('@')[0]
+            : undefined),
       isCarryover: isCarryover || undefined,
       sourceFiscalYear: isCarryover ? sourceFiscalYear : undefined,
       parentCaseId: parentCaseId || undefined,
@@ -786,7 +949,14 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
     onSaveCase(finalCase, {
       autoCreateDriveFolder: !editingCase && autoCreateDriveFolder
     });
+    setShowCloseConfirm(false);
     onClose();
+    return true;
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    commitCaseSave();
   };
 
   const occupiedAmount = awardAmount && Number(awardAmount) > 0 ? Number(awardAmount) : budgetAmount;
@@ -799,7 +969,7 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-xs">
-      <div className="bg-white rounded-2xl sm:rounded-3xl max-w-4xl w-full shadow-2xl border border-slate-200 overflow-hidden max-h-[92vh] flex flex-col">
+      <div className="relative bg-white rounded-2xl sm:rounded-3xl max-w-4xl w-full shadow-2xl border border-slate-200 overflow-hidden max-h-[92vh] flex flex-col">
         {/* Header */}
         <div className="p-4 sm:p-5 bg-linear-to-r from-indigo-700 to-indigo-900 text-white flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
@@ -817,8 +987,9 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             className="p-1.5 hover:bg-white/10 rounded-xl text-white/80 hover:text-white transition-colors shrink-0"
+            aria-label="關閉視窗"
           >
             <X className="w-5 h-5" />
           </button>
@@ -826,6 +997,12 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
 
         {/* Form Body */}
         <form onSubmit={handleSubmit} className="p-4 sm:p-6 overflow-y-auto space-y-5 flex-1 text-slate-800 text-xs">
+          {formError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl font-bold flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>{formError}</span>
+            </div>
+          )}
           {/* Carryover / Prior-year Uncompleted Case Importer */}
           {!editingCase && allCases.length > 0 && (
             <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 space-y-2.5">
@@ -1354,39 +1531,69 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
               </div>
             </div>
 
-            <div className="sm:w-72 shrink-0">
+            <div className="sm:w-80 shrink-0">
               {activeMembers.length > 0 ? (
                 <select
-                  value={assignedToEmail}
+                  value={normalizeEmail(assignedToEmail)}
                   disabled={!canAssignHandler}
                   onChange={(e) => {
-                    const nextEmail = e.target.value;
+                    const nextEmail = normalizeEmail(e.target.value);
                     setAssignedToEmail(nextEmail);
+                    if (!nextEmail) {
+                      setAssignedToName('');
+                      return;
+                    }
                     const matched = activeMembers.find(
-                      (m) => normalizeEmail(m.email) === normalizeEmail(nextEmail)
+                      (m) => normalizeEmail(m.email) === nextEmail
                     );
-                    setAssignedToName(matched?.displayName || '');
+                    setAssignedToName(
+                      matched?.displayName?.trim() || nextEmail.split('@')[0]
+                    );
                   }}
                   className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 disabled:opacity-60"
                 >
                   <option value="">-- 未指派（由建立者承辦）--</option>
-                  {assignedToEmail &&
+                  {normalizeEmail(assignedToEmail) &&
                     !activeMembers.some(
                       (m) => normalizeEmail(m.email) === normalizeEmail(assignedToEmail)
                     ) && (
-                      <option value={assignedToEmail}>
-                        {assignedToName || assignedToEmail} ({assignedToEmail})
+                      <option value={normalizeEmail(assignedToEmail)}>
+                        {assignedToName || normalizeEmail(assignedToEmail)}（{normalizeEmail(assignedToEmail)}）
                       </option>
                     )}
-                  {activeMembers.map((m) => (
-                    <option key={m.id} value={m.email}>
-                      {m.displayName}（{m.email}）
-                    </option>
-                  ))}
+                  {activeMembers.map((m) => {
+                    const normalizedMemberEmail = normalizeEmail(m.email);
+                    return (
+                      <option key={m.id} value={normalizedMemberEmail}>
+                        {m.displayName || normalizedMemberEmail}（{normalizedMemberEmail}）
+                      </option>
+                    );
+                  })}
                 </select>
+              ) : canAssignHandler ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    value={assignedToName}
+                    onChange={(e) => setAssignedToName(e.target.value)}
+                    placeholder="承辦人姓名（選填）"
+                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900"
+                  />
+                  <input
+                    type="email"
+                    value={assignedToEmail}
+                    onChange={(e) => setAssignedToEmail(e.target.value)}
+                    placeholder="承辦 Google Email"
+                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-mono text-slate-900"
+                  />
+                </div>
               ) : (
                 <div className="px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 truncate">
-                  {assignedToName || editingCase?.createdByName || currentAccess?.currentName || '本機單機模式'}
+                  {assignedToName ||
+                    normalizeEmail(assignedToEmail) ||
+                    editingCase?.createdByName ||
+                    currentAccess?.currentName ||
+                    '本機單機模式'}
                 </div>
               )}
             </div>
@@ -1616,23 +1823,82 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
           )}
 
           {/* Submit buttons */}
-          <div className="pt-2 flex items-center justify-end gap-3 border-t border-slate-200">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-colors"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>{editingCase ? '儲存變更' : '建立採購案'}</span>
-            </button>
+          <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200">
+            <div className="text-[11px] text-slate-500">
+              {isFormDirty ? (
+                <span className="font-semibold text-amber-700">尚有未儲存的表單修改</span>
+              ) : (
+                <span>關閉時若有未儲存內容將自動提醒確認</span>
+              )}
+            </div>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={requestClose}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-colors"
+              >
+                關閉／取消
+              </button>
+              <button
+                type="submit"
+                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{editingCase ? '變更存儲（儲存並同步）' : '建立採購案並存儲'}</span>
+              </button>
+            </div>
           </div>
         </form>
+
+        {showCloseConfirm && (
+          <div className="absolute inset-0 z-20 bg-slate-900/55 backdrop-blur-2xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-xl bg-amber-100 text-amber-700 shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div className="space-y-1">
+                  <h4 className="font-bold text-sm text-slate-900">離開前是否先儲存變更？</h4>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    您目前編輯的採購案件內容尚未存儲，若直接關閉將遺失本次變更。
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setShowCloseConfirm(false)}
+                  className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold"
+                >
+                  繼續編輯
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCloseConfirm(false);
+                    onClose();
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold"
+                >
+                  不儲存直接關閉
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const saved = commitCaseSave();
+                    if (!saved) {
+                      setShowCloseConfirm(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>儲存變更並關閉</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

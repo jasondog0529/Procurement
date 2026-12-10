@@ -10,15 +10,18 @@
  */
 
 import {
+  BudgetAccountType,
   BudgetAllocationSummary,
   BudgetItem,
   InstallmentStatus,
   PaymentFrequency,
   PerformancePaymentInstallment,
   ProcurementCase,
-  StatutoryRuleGuide
+  ProcurementCategory,
+  StatutoryRuleGuide,
+  VisualDashboardSummary
 } from '../types/procurement';
-import { addDays, formatDate } from './procurementDefaults';
+import { addDays, formatDate, STAGES } from './procurementDefaults';
 
 /**
  * 預算法規與經費核銷實務條文彙整（搭配採購法規共同檢視）
@@ -202,6 +205,114 @@ export function computeCaseReimbursementStats(caseItem: ProcurementCase) {
     reimbursingCount,
     remainingUnpaid,
     reimbursementRate
+  };
+}
+
+/**
+ * 彙算總庫視覺化儀表板（Visual_Dashboard）即時指標，對應 Google Sheet Visual_Dashboard 與 Firestore Visual_Dashboard/summary
+ */
+export function computeVisualDashboardSummary(
+  cases: ProcurementCase[],
+  budgets: BudgetItem[],
+  workspaceId: string = 'tfd_telecom_main'
+): VisualDashboardSummary {
+  const summaries = budgets.map(b => computeBudgetSummary(b, cases));
+  const totalApprovedBudget = budgets.reduce((sum, b) => sum + Math.max(0, b.approvedAmount || 0), 0);
+  const totalAvailableBudget = summaries.reduce((sum, s) => sum + Math.max(0, s.totalBudget), 0);
+  const totalCaseBudget = cases.reduce((sum, c) => sum + Math.max(0, c.budgetAmount || 0), 0);
+  const totalAwardAmount = cases.reduce(
+    (sum, c) => sum + (typeof c.awardAmount === 'number' && c.awardAmount > 0 ? c.awardAmount : 0),
+    0
+  );
+  const totalContractSavings = cases.reduce((sum, c) => {
+    if (typeof c.awardAmount === 'number' && c.awardAmount > 0 && c.budgetAmount > c.awardAmount) {
+      return sum + (c.budgetAmount - c.awardAmount);
+    }
+    return sum;
+  }, 0);
+  const totalReimbursedAmount = cases.reduce((sum, c) => {
+    const instSum = (c.installments || []).reduce((s, i) => s + Math.max(0, i.reimbursedAmount || 0), 0);
+    return sum + instSum;
+  }, 0);
+  const totalRemainingAvailable = summaries.reduce((sum, s) => sum + s.remainingAvailable, 0);
+  const avgProgressPercentage =
+    cases.length > 0
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            Math.round((cases.reduce((sum, c) => sum + (c.progressPercentage || 0), 0) / cases.length) * 10) / 10
+          )
+        )
+      : 0;
+  const reimbursementRate =
+    totalAvailableBudget > 0
+      ? Math.round((totalReimbursedAmount / totalAvailableBudget) * 1000) / 10
+      : totalCaseBudget > 0
+        ? Math.round((totalReimbursedAmount / totalCaseBudget) * 1000) / 10
+        : 0;
+
+  const stageDistribution = STAGES.map(st => {
+    const stageCases = cases.filter(c => c.currentStageId === st.id);
+    const budgetAmount = stageCases.reduce((sum, c) => sum + Math.max(0, c.budgetAmount || 0), 0);
+    const reimbursed = stageCases.reduce(
+      (sum, c) => sum + (c.installments || []).reduce((s, i) => s + Math.max(0, i.reimbursedAmount || 0), 0),
+      0
+    );
+    return {
+      stageId: st.id,
+      stageName: st.name,
+      caseCount: stageCases.length,
+      budgetAmount,
+      reimbursedAmount: reimbursed
+    };
+  });
+
+  const categories: ProcurementCategory[] = ['勞務', '財物', '工程'];
+  const categoryDistribution = categories.map(category => {
+    const catCases = cases.filter(c => c.category === category);
+    const budgetAmount = catCases.reduce((sum, c) => sum + Math.max(0, c.budgetAmount || 0), 0);
+    const reimbursed = catCases.reduce(
+      (sum, c) => sum + (c.installments || []).reduce((s, i) => s + Math.max(0, i.reimbursedAmount || 0), 0),
+      0
+    );
+    return {
+      category,
+      caseCount: catCases.length,
+      budgetAmount,
+      reimbursedAmount: reimbursed
+    };
+  });
+
+  const accountTypes: BudgetAccountType[] = ['經常門', '資本門'];
+  const accountTypeSummary = accountTypes.map(accountType => {
+    const matched = summaries.filter(s => s.budget.accountType === accountType);
+    return {
+      accountType,
+      availableBudget: matched.reduce((sum, s) => sum + s.totalBudget, 0),
+      committedAmount: matched.reduce((sum, s) => sum + s.committedAmount, 0),
+      reimbursedAmount: matched.reduce((sum, s) => sum + s.reimbursedAmount, 0)
+    };
+  });
+
+  return {
+    id: 'summary',
+    workspaceId,
+    totalCasesCount: cases.length,
+    totalBudgetCount: budgets.length,
+    totalApprovedBudget,
+    totalAvailableBudget,
+    totalCaseBudget,
+    totalAwardAmount,
+    totalContractSavings,
+    totalReimbursedAmount,
+    totalRemainingAvailable,
+    avgProgressPercentage,
+    reimbursementRate,
+    stageDistribution,
+    categoryDistribution,
+    accountTypeSummary,
+    updatedAt: new Date().toISOString()
   };
 }
 

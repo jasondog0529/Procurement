@@ -26,14 +26,23 @@ import {
 } from './services/procurementDefaults';
 import { computeCaseReimbursementStats } from './services/budgetDefaults';
 import {
-  clearPendingDirtyCaseIds,
+  clearAllPendingCloudChanges,
+  CloudSyncMode,
   createRepository,
   HealthCheckResult,
+  loadCloudSyncMode,
+  loadPendingCloudChangeCounts,
+  loadPendingDeletedCaseIds,
   loadPendingDirtyCaseIds,
   loadServerConfig,
   markLocalDefaultsSeeded,
+  markPendingDeletedCaseIds,
+  PendingCloudChangeCounts,
+  saveCloudSyncMode,
   saveServerConfig,
   ServerConnectionConfig,
+  subscribeCloudSyncMode,
+  subscribePendingCloudChangeCounts,
   subscribePendingDirtyCaseIds
 } from './services/repository/DataRepository';
 import { useProcurementStore } from './hooks/useProcurementStore';
@@ -59,6 +68,7 @@ import {
   reconcileByLatestTimestamp,
   removeTeamMember,
   saveSharedTeamDriveMeta,
+  saveSharedYearFolderMapping,
   startFirestoreWorkspaceSync,
   SyncConsentItem,
   TeamWorkspaceDriveConfig,
@@ -67,6 +77,7 @@ import {
 } from './services/firestoreSync';
 import {
   BOOTSTRAP_ADMIN_EMAIL,
+  canUserAssignHandler,
   canUserEditBilling,
   canUserEditCase,
   normalizeEmail,
@@ -76,15 +87,21 @@ import {
 } from './services/permissions';
 import {
   consolidateDriveYearFolders,
+  consolidatePersonalDriveRootFolders,
   createProcurementDriveFolderTree,
   ensureSystemDatabaseFolder,
+  findSharedProcurementSpreadsheet,
+  findSharedTeamRootForNonAdmin,
+  findSharedTeamYearFoldersForNonAdmin,
   loadAppStateFromDrive,
   parseDriveFolderIdInput,
   recoverCasesFromDrive,
+  recoverPersonalDriveCases,
   resolveCaseYearFolderLabel,
   resolveProcurementRootFolder,
   saveAppStateToDrive,
   setupSharedTeamDriveRoot,
+  syncCasesToPersonalDriveMirror,
   syncDriveResourcePermissions,
   syncSingleMemberDriveAccess,
   SYSTEM_DATABASE_FOLDER_NAME,
@@ -94,8 +111,13 @@ import {
 } from './services/googleDriveService';
 import {
   createProcurementSpreadsheet,
+  deduplicateDateCoercedCases,
   extractSpreadsheetIdFromUrl,
-  recordCaseDeletionInSheet
+  normalizeSheetCaseNumberText,
+  readProcurementMasterSheetSnapshot,
+  reconcileSheetCaseMasterWithAppCases,
+  recordCaseDeletionInSheet,
+  syncProcurementSpreadsheet
 } from './services/googleSheetsService';
 import { syncCaseToCalendar } from './services/googleCalendarService';
 import { createProcurementDoc, DocTemplateType } from './services/googleDocsService';
@@ -149,8 +171,11 @@ export default function App() {
     updateCaseBilling,
     updateSingleInstallment,
     unbindBudgetFromCases,
+    syncBudgetCodeToLinkedCases,
     attachDriveFolderToCase,
     bulkUpdateCaseFolders,
+    updateCaseAssignee,
+    backfillCaseAttributions,
     updateCaseFollowOn,
     attachSpreadsheetToAllCases,
     replaceAllCases
@@ -249,9 +274,24 @@ export default function App() {
   const [pendingDirtyIds, setPendingDirtyIds] = useState<Set<string>>(() =>
     loadPendingDirtyCaseIds()
   );
+  const [pendingCloudCounts, setPendingCloudCounts] = useState<PendingCloudChangeCounts>(() =>
+    loadPendingCloudChangeCounts()
+  );
+  const [syncMode, setSyncMode] = useState<CloudSyncMode>(() => loadCloudSyncMode());
   const [sharedDriveConfig, setSharedDriveConfig] = useState<TeamWorkspaceDriveConfig | null>(null);
   const [isSyncingSharedDrive, setIsSyncingSharedDrive] = useState(false);
   const [isConsolidatingDriveFolders, setIsConsolidatingDriveFolders] = useState(false);
+  const [isMirroringPersonalDrive, setIsMirroringPersonalDrive] = useState(false);
+  const [isImportingPersonalDrive, setIsImportingPersonalDrive] = useState(false);
+  const [isCloudHydrated, setIsCloudHydrated] = useState(false);
+  const [hasLoadedTeamMembers, setHasLoadedTeamMembers] = useState(false);
+  const [isAutoDriveGovernanceRunning, setIsAutoDriveGovernanceRunning] = useState(false);
+  const autoDriveGovernanceDoneKeyRef = useRef<string>('');
+  const autoDriveGovernanceInFlightRef = useRef<boolean>(false);
+  const nonAdminDrivePullKeyRef = useRef<string>('');
+  const nonAdminDrivePullInFlightRef = useRef<boolean>(false);
+  const latestTeamMembersRef = useRef<WorkspaceMember[]>(teamMembers);
+  latestTeamMembersRef.current = teamMembers;
   const [syncConsentState, setSyncConsentState] = useState<{
     isOpen: boolean;
     mode: SyncConsentMode;
@@ -261,14 +301,26 @@ export default function App() {
     mode: 'hydration_conflict',
     items: []
   });
-  const pendingDirtyCount = pendingDirtyIds.size;
+  const pendingDirtyCount = pendingCloudCounts.totalCount;
   const pendingDirtyIdsRef = useRef(pendingDirtyIds);
   pendingDirtyIdsRef.current = pendingDirtyIds;
+  const pendingCloudCountsRef = useRef(pendingCloudCounts);
+  pendingCloudCountsRef.current = pendingCloudCounts;
+  const syncModeRef = useRef<CloudSyncMode>(syncMode);
+  syncModeRef.current = syncMode;
   const syncConsentItemsCountRef = useRef(0);
   syncConsentItemsCountRef.current = syncConsentState.isOpen ? syncConsentState.items.length : 0;
 
   useEffect(() => {
     return subscribePendingDirtyCaseIds(setPendingDirtyIds);
+  }, []);
+
+  useEffect(() => {
+    return subscribePendingCloudChangeCounts(setPendingCloudCounts);
+  }, []);
+
+  useEffect(() => {
+    return subscribeCloudSyncMode(setSyncMode);
   }, []);
 
   // 8. 破壞性操作／Google API 寫入前強制確認對話框狀態
@@ -307,6 +359,14 @@ export default function App() {
   const lastToastDedupRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
   const outgoingFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const driveCreationInFlightRef = useRef<Set<string>>(new Set());
+  const workspaceAccessRef = useRef<WorkspaceAccessState>(workspaceAccess);
+  workspaceAccessRef.current = workspaceAccess;
+  const sharedDriveConfigRef = useRef<TeamWorkspaceDriveConfig | null>(sharedDriveConfig);
+  sharedDriveConfigRef.current = sharedDriveConfig;
+  const accessTokenRef = useRef<string | null>(accessToken);
+  accessTokenRef.current = accessToken;
+  const sheetSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sheetSyncInFlightRef = useRef<Promise<{ ok: boolean; spreadsheetUrl?: string; error?: string }> | null>(null);
   const prevCaseMutationSeqRef = useRef(localMutationSeq);
   const prevBudgetMutationSeqRef = useRef(localBudgetMutationSeq);
   const prevMetaSyncRef = useRef({ createdSheetUrl, lastDriveSyncAt });
@@ -323,6 +383,387 @@ export default function App() {
     caseHistory,
     sheetUrl: createdSheetUrl,
     lastDriveSyncAt
+  };
+
+  const resolveBoundSpreadsheetId = async (activeToken?: string | null): Promise<string | null> => {
+    const snap = latestSnapshotRef.current;
+    const directId =
+      extractSpreadsheetIdFromUrl(snap.sheetUrl) ||
+      snap.cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
+      null;
+    if (directId) return directId;
+    if (!activeToken) return null;
+
+    const isTeamNonAdmin =
+      workspaceAccessRef.current.status === 'authorized' &&
+      workspaceAccessRef.current.role !== 'admin';
+    const sharedRootId = sharedDriveConfigRef.current?.sharedDriveRootFolderId;
+    if (isTeamNonAdmin && !sharedRootId) {
+      return null;
+    }
+
+    try {
+      const discovered = await findSharedProcurementSpreadsheet(activeToken, sharedRootId, {
+        requireSharedTeamRoot: isTeamNonAdmin
+      });
+      if (discovered?.spreadsheetId) {
+        prevMetaSyncRef.current = {
+          ...prevMetaSyncRef.current,
+          createdSheetUrl: discovered.spreadsheetUrl
+        };
+        setCreatedSheetUrl(discovered.spreadsheetUrl);
+        if (workspaceAccessRef.current.permissions.canExportWorkspace) {
+          void repository.saveMeta({ sheetUrl: discovered.spreadsheetUrl });
+        }
+        return discovered.spreadsheetId;
+      }
+    } catch (err) {
+      console.warn('自動搜尋總控 Google Sheet 失敗:', err);
+    }
+    return null;
+  };
+
+  /**
+   * 同步連結「Firestore /workspaces/tfd_telecom_main/Case_Master」與
+   * Google Drive「採購管理總目錄 → 00_系統資料庫與歷程 → 📊 消防局電信股_採購預算核銷總控庫 → Case_Master」分頁：
+   * 1. 若總控 Sheet 尚未建立且目前為管理員，可於 allowCreateSheetIfMissing 時自動建立於 00_系統資料庫與歷程。
+   * 2. 先讀取 Sheet 總控庫 Case_Master / Budget_Master / Case_History（缺少 Case_Master 分頁時自動補建）。
+   * 3. 將 Sheet 新增或異動列與目前 App / Firestore 案件合併，補齊 Firestore 遺漏或尚未建立的 Case_Master 文件。
+   * 4. 將最新完整結果寫回 Google Sheet 6 大工作表，使 Firestore Case_Master 與 Sheet Case_Master 一致對齊。
+   */
+  const syncSheetCaseMasterWithFirestore = async (
+    activeToken: string,
+    options?: {
+      explicitSpreadsheetId?: string;
+      allowCreateSheetIfMissing?: boolean;
+      forceFirestorePush?: boolean;
+    }
+  ): Promise<{
+    ok: boolean;
+    spreadsheetId?: string;
+    spreadsheetUrl?: string;
+    addedFromSheetCount: number;
+    updatedFromSheetCount: number;
+    addedBudgetsCount: number;
+    uploadedToFirestoreCount: number;
+    firestoreCasesCount: number;
+    sheetRowsCount: number;
+    error?: string;
+  }> => {
+    try {
+      const isTeamNonAdmin =
+        workspaceAccessRef.current.status === 'authorized' &&
+        workspaceAccessRef.current.role !== 'admin';
+      const sharedRootId = sharedDriveConfigRef.current?.sharedDriveRootFolderId;
+      let targetSheetId =
+        options?.explicitSpreadsheetId || (await resolveBoundSpreadsheetId(activeToken));
+      let discoveredRootId = sharedRootId;
+
+      if (!targetSheetId && !isTeamNonAdmin && options?.allowCreateSheetIfMissing) {
+        const ownerEmail = normalizeEmail(
+          user?.email || firebaseUser?.email || BOOTSTRAP_ADMIN_EMAIL
+        );
+        const permOptions = {
+          members: latestTeamMembersRef.current,
+          ownerOrAssigneeEmails: ownerEmail ? [ownerEmail] : undefined,
+          requireSharedTeamRoot: false
+        };
+        const dbInfo = await ensureSystemDatabaseFolder(activeToken, sharedRootId, permOptions);
+        discoveredRootId = dbInfo.rootFolderId;
+        const snapNow = latestSnapshotRef.current;
+        const created = await createProcurementSpreadsheet(
+          snapNow.cases,
+          activeToken,
+          dbInfo.dbFolderId,
+          snapNow.budgets,
+          snapNow.caseHistory
+        );
+        targetSheetId = created.spreadsheetId;
+        setCreatedSheetUrl(created.spreadsheetUrl);
+        if (workspaceAccessRef.current.permissions.canExportWorkspace) {
+          void repository.saveMeta({ sheetUrl: created.spreadsheetUrl });
+        }
+        await syncDriveResourcePermissions(targetSheetId, activeToken, permOptions).catch(() => {});
+      }
+
+      if (!targetSheetId) {
+        return {
+          ok: false,
+          addedFromSheetCount: 0,
+          updatedFromSheetCount: 0,
+          addedBudgetsCount: 0,
+          uploadedToFirestoreCount: 0,
+          firestoreCasesCount: latestSnapshotRef.current.cases.length,
+          sheetRowsCount: 0,
+          error: '尚未在「採購管理總目錄 / 00_系統資料庫與歷程」找到「消防局電信股_採購預算核銷總控庫」Google Sheet'
+        };
+      }
+
+      const sheetSnap = await readProcurementMasterSheetSnapshot(targetSheetId, activeToken);
+      if (sheetSnap.spreadsheetUrl && sheetSnap.spreadsheetUrl !== latestSnapshotRef.current.sheetUrl) {
+        prevMetaSyncRef.current = {
+          ...prevMetaSyncRef.current,
+          createdSheetUrl: sheetSnap.spreadsheetUrl
+        };
+        setCreatedSheetUrl(sheetSnap.spreadsheetUrl);
+        if (workspaceAccessRef.current.permissions.canExportWorkspace) {
+          void repository.saveMeta({ sheetUrl: sheetSnap.spreadsheetUrl });
+        }
+      }
+
+      const snap = latestSnapshotRef.current;
+      const reconciled = reconcileSheetCaseMasterWithAppCases({
+        sheetSnapshot: sheetSnap,
+        currentCases: snap.cases,
+        currentBudgets: snap.budgets,
+        caseHistory: snap.caseHistory,
+        dirtyCaseIds: loadPendingDirtyCaseIds(),
+        deletedCaseIds: loadPendingDeletedCaseIds(),
+        fallbackActor: {
+          uid: firebaseUser?.uid || user?.uid,
+          email: normalizeEmail(firebaseUser?.email || user?.email) || undefined,
+          name: firebaseUser?.displayName || user?.displayName || undefined
+        }
+      });
+
+      let workingCases = reconciled.mergedCases;
+      let workingBudgets = reconciled.mergedBudgets;
+
+      if (reconciled.addedBudgetsCount > 0) {
+        const prevBudgetIds = new Set(snap.budgets.map((b) => b.id));
+        const addedBudgetIds = workingBudgets
+          .filter((b) => !prevBudgetIds.has(b.id))
+          .map((b) => b.id);
+        replaceAllBudgets(workingBudgets, { markDirty: false, dirtyIds: addedBudgetIds });
+      }
+      if (
+        reconciled.removedDuplicateIds.length > 0 &&
+        workspaceAccessRef.current.permissions.canDeleteCase
+      ) {
+        markPendingDeletedCaseIds(reconciled.removedDuplicateIds);
+      }
+      if (
+        reconciled.addedFromSheetCount > 0 ||
+        reconciled.updatedFromSheetCount > 0 ||
+        reconciled.removedDuplicateIds.length > 0 ||
+        reconciled.modifiedCaseIds.length > 0
+      ) {
+        replaceAllCases(workingCases, {
+          markDirty: false,
+          dirtyIds: reconciled.modifiedCaseIds
+        });
+      }
+
+      let uploadedToFirestoreCount = 0;
+      let firestoreCasesCount = workingCases.length;
+      const currentCloudCount = syncSessionRef.current?.getCloudCaseCount?.() ?? -1;
+      const needsFirestorePush =
+        options?.forceFirestorePush ||
+        reconciled.addedFromSheetCount > 0 ||
+        reconciled.updatedFromSheetCount > 0 ||
+        reconciled.removedDuplicateIds.length > 0 ||
+        reconciled.addedBudgetsCount > 0 ||
+        (currentCloudCount >= 0 && currentCloudCount < workingCases.length);
+
+      if (syncSessionRef.current && needsFirestorePush) {
+        const pushRes = await syncSessionRef.current.forceSyncNow({
+          cases: workingCases,
+          budgets: workingBudgets,
+          caseHistory: snap.caseHistory,
+          sheetUrl: sheetSnap.spreadsheetUrl,
+          lastDriveSyncAt: snap.lastDriveSyncAt
+        });
+        if (pushRes.error) {
+          return {
+            ok: false,
+            spreadsheetId: targetSheetId,
+            spreadsheetUrl: sheetSnap.spreadsheetUrl,
+            addedFromSheetCount: reconciled.addedFromSheetCount,
+            updatedFromSheetCount: reconciled.updatedFromSheetCount,
+            addedBudgetsCount: reconciled.addedBudgetsCount,
+            uploadedToFirestoreCount: pushRes.uploadedCases,
+            firestoreCasesCount: pushRes.cloudCases,
+            sheetRowsCount: sheetSnap.caseMasterRows.length,
+            error: pushRes.error
+          };
+        }
+        hasPendingOutgoingSyncRef.current = false;
+        uploadedToFirestoreCount = pushRes.uploadedCases;
+        firestoreCasesCount = pushRes.cloudCases;
+        workingCases = latestSnapshotRef.current.cases;
+        workingBudgets = latestSnapshotRef.current.budgets;
+      }
+
+      if (workspaceAccessRef.current.permissions.canExportWorkspace) {
+        const syncRes = await syncProcurementSpreadsheet(
+          targetSheetId,
+          workingCases,
+          activeToken,
+          workingBudgets,
+          latestSnapshotRef.current.caseHistory
+        );
+        if (syncRes.spreadsheetUrl && syncRes.spreadsheetUrl !== latestSnapshotRef.current.sheetUrl) {
+          prevMetaSyncRef.current = {
+            ...prevMetaSyncRef.current,
+            createdSheetUrl: syncRes.spreadsheetUrl
+          };
+          setCreatedSheetUrl(syncRes.spreadsheetUrl);
+          void repository.saveMeta({ sheetUrl: syncRes.spreadsheetUrl });
+        }
+        if (!sharedRootId && discoveredRootId && workspaceAccessRef.current.role === 'admin') {
+          setSharedDriveConfig((prev) =>
+            prev || {
+              sharedDriveRootFolderId: discoveredRootId!,
+              sharedDriveRootFolderUrl: `https://drive.google.com/drive/folders/${discoveredRootId}`,
+              sharedDriveOwnerEmail:
+                normalizeEmail(user?.email || firebaseUser?.email || BOOTSTRAP_ADMIN_EMAIL) ||
+                BOOTSTRAP_ADMIN_EMAIL
+            }
+          );
+        }
+      }
+
+      return {
+        ok: true,
+        spreadsheetId: targetSheetId,
+        spreadsheetUrl: sheetSnap.spreadsheetUrl,
+        addedFromSheetCount: reconciled.addedFromSheetCount,
+        updatedFromSheetCount: reconciled.updatedFromSheetCount,
+        addedBudgetsCount: reconciled.addedBudgetsCount,
+        uploadedToFirestoreCount,
+        firestoreCasesCount,
+        sheetRowsCount: Math.max(sheetSnap.caseMasterRows.length, workingCases.length)
+      };
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : String(err || '同步 Case_Master 失敗');
+      return {
+        ok: false,
+        addedFromSheetCount: 0,
+        updatedFromSheetCount: 0,
+        addedBudgetsCount: 0,
+        uploadedToFirestoreCount: 0,
+        firestoreCasesCount: latestSnapshotRef.current.cases.length,
+        sheetRowsCount: 0,
+        error: msg
+      };
+    }
+  };
+
+  const syncBoundGoogleSheetInPlace = async (
+    activeToken: string,
+    explicitSpreadsheetId?: string
+  ): Promise<{ ok: boolean; spreadsheetUrl?: string; error?: string }> => {
+    if (sheetSyncInFlightRef.current) {
+      await sheetSyncInFlightRef.current.catch(() => {});
+    }
+    const runner = (async () => {
+      try {
+        const targetSheetId =
+          explicitSpreadsheetId || (await resolveBoundSpreadsheetId(activeToken));
+        if (!targetSheetId) {
+          return { ok: false, error: '尚未建立或綁定「消防局電信股_採購預算核銷總控庫」Google Sheet' };
+        }
+        // 寫回前先安全比對 Sheet Case_Master 是否有新增人工列（不覆蓋已刪除或本機待寫入修改）
+        try {
+          const sheetSnap = await readProcurementMasterSheetSnapshot(targetSheetId, activeToken);
+          const snapBefore = latestSnapshotRef.current;
+          const reconciled = reconcileSheetCaseMasterWithAppCases({
+            sheetSnapshot: sheetSnap,
+            currentCases: snapBefore.cases,
+            currentBudgets: snapBefore.budgets,
+            caseHistory: snapBefore.caseHistory,
+            dirtyCaseIds: loadPendingDirtyCaseIds(),
+            deletedCaseIds: loadPendingDeletedCaseIds(),
+            fallbackActor: {
+              uid: firebaseUser?.uid || user?.uid,
+              email: normalizeEmail(firebaseUser?.email || user?.email) || undefined,
+              name: firebaseUser?.displayName || user?.displayName || undefined
+            }
+          });
+          if (reconciled.addedBudgetsCount > 0) {
+            const prevBudgetIds = new Set(snapBefore.budgets.map((b) => b.id));
+            const addedBudgetIds = reconciled.mergedBudgets
+              .filter((b) => !prevBudgetIds.has(b.id))
+              .map((b) => b.id);
+            replaceAllBudgets(reconciled.mergedBudgets, {
+              markDirty: false,
+              dirtyIds: addedBudgetIds
+            });
+          }
+          if (reconciled.addedFromSheetCount > 0) {
+            replaceAllCases(reconciled.mergedCases, {
+              markDirty: false,
+              dirtyIds: reconciled.modifiedCaseIds
+            });
+          }
+        } catch {
+          // Fallback silently to direct push if read-before-write encounters a transient error
+        }
+
+        const snap = latestSnapshotRef.current;
+        const syncRes = await syncProcurementSpreadsheet(
+          targetSheetId,
+          snap.cases,
+          activeToken,
+          snap.budgets,
+          snap.caseHistory
+        );
+        if (syncRes.spreadsheetUrl && syncRes.spreadsheetUrl !== snap.sheetUrl) {
+          prevMetaSyncRef.current = {
+            ...prevMetaSyncRef.current,
+            createdSheetUrl: syncRes.spreadsheetUrl
+          };
+          setCreatedSheetUrl(syncRes.spreadsheetUrl);
+          if (workspaceAccessRef.current.permissions.canExportWorkspace) {
+            void repository.saveMeta({ sheetUrl: syncRes.spreadsheetUrl });
+          }
+        }
+        return { ok: true, spreadsheetUrl: syncRes.spreadsheetUrl };
+      } catch (err: any) {
+        const msg = err instanceof Error ? err.message : String(err || '寫入 Google Sheet 失敗');
+        return { ok: false, error: msg };
+      } finally {
+        sheetSyncInFlightRef.current = null;
+      }
+    })();
+    sheetSyncInFlightRef.current = runner;
+    return runner;
+  };
+
+  const scheduleGoogleSheetSync = (delayMs = 800) => {
+    if (typeof window === 'undefined' || isApplyingRemoteRef.current) return;
+    if (sheetSyncTimerRef.current) {
+      clearTimeout(sheetSyncTimerRef.current);
+    }
+    sheetSyncTimerRef.current = setTimeout(() => {
+      sheetSyncTimerRef.current = null;
+      if (isApplyingRemoteRef.current) return;
+      const liveToken = getCachedAccessToken() || accessTokenRef.current;
+      if (!liveToken) return;
+      void syncBoundGoogleSheetInPlace(liveToken).then((result) => {
+        if (!result.ok && result.error && !result.error.includes('尚未建立或綁定')) {
+          const errLower = result.error.toLowerCase();
+          if (
+            result.error.includes('GOOGLE_AUTH_EXPIRED') ||
+            result.error.includes('GOOGLE_SCOPE_MISSING')
+          ) {
+            handleWorkspaceApiError('同步總控 Google Sheet（Case_Master）', new Error(result.error));
+          } else if (
+            errLower.includes('permission') ||
+            errLower.includes('403') ||
+            errLower.includes('caller does not have permission') ||
+            result.error.includes('權限')
+          ) {
+            showToast(
+              `寫入共用總控 Google Sheet（Case_Master）權限不足：${result.error}。請確認管理員已於「權限管理」同步共用編輯權限。`,
+              'error'
+            );
+          } else {
+            console.warn('背景同步總控 Google Sheet 失敗:', result.error);
+          }
+        }
+      });
+    }, delayMs);
   };
 
   const flushOutgoingSyncRef = useRef<() => Promise<void>>(async () => {});
@@ -428,9 +869,16 @@ export default function App() {
       setOnlineCollaborators([]);
       setCloudSyncDiagnostics(null);
       setSharedDriveConfig(null);
+      setIsCloudHydrated(false);
+      setHasLoadedTeamMembers(false);
+      autoDriveGovernanceDoneKeyRef.current = '';
       setSyncConsentState({ isOpen: false, mode: 'hydration_conflict', items: [] });
       return;
     }
+
+    setIsCloudHydrated(false);
+    setHasLoadedTeamMembers(false);
+    autoDriveGovernanceDoneKeyRef.current = '';
 
     let cancelled = false;
     let releaseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -440,7 +888,11 @@ export default function App() {
       if (releaseTimer) clearTimeout(releaseTimer);
       releaseTimer = setTimeout(() => {
         isApplyingRemoteRef.current = false;
-        if (hasPendingOutgoingSyncRef.current && syncSessionRef.current) {
+        if (
+          hasPendingOutgoingSyncRef.current &&
+          syncSessionRef.current &&
+          syncModeRef.current === 'auto_bidirectional'
+        ) {
           scheduleOutgoingSync(0);
         }
       }, 150);
@@ -457,6 +909,7 @@ export default function App() {
         onMembersSnapshot: (members) => {
           if (cancelled) return;
           setTeamMembers(members);
+          setHasLoadedTeamMembers(true);
         },
         onPresenceSnapshot: (collaborators) => {
           if (cancelled) return;
@@ -471,9 +924,14 @@ export default function App() {
           casesCount,
           budgetsCount,
           mergedLocalCases,
-          pendingConsentCount
+          pendingConsentCount,
+          skippedPermissionItems
         }) => {
           if (cancelled) return;
+          setIsCloudHydrated(true);
+          if (skippedPermissionItems && skippedPermissionItems.length > 0) {
+            return;
+          }
           if (seededFromLocal) {
             showToast(
               '已將本機進度自動建立至雲端同步庫，之後登入其他裝置皆會自動同步。',
@@ -508,7 +966,18 @@ export default function App() {
           if (cancelled) return;
           markRemoteApplying();
           markLocalDefaultsSeeded();
-          const migrated = replaceAllCases(remoteCases);
+          const deduped = deduplicateDateCoercedCases(remoteCases);
+          const hasMerged =
+            deduped.removedDuplicateIds.length > 0 || deduped.updatedSurvivingIds.length > 0;
+          const canPersistCleanup = workspaceAccessRef.current.permissions.canDeleteCase;
+          const migrated = replaceAllCases(deduped.cases, {
+            markDirty: false,
+            ...(hasMerged && canPersistCleanup ? { dirtyIds: deduped.updatedSurvivingIds } : {})
+          });
+          if (deduped.removedDuplicateIds.length > 0 && canPersistCleanup) {
+            markPendingDeletedCaseIds(deduped.removedDuplicateIds);
+            scheduleGoogleSheetSync();
+          }
           setSelectedCaseId((prev) =>
             migrated.some((c) => c.id === prev) ? prev : migrated[0]?.id || ''
           );
@@ -543,7 +1012,8 @@ export default function App() {
               sharedDriveRootFolderUrl:
                 meta.sharedDriveRootFolderUrl ||
                 `https://drive.google.com/drive/folders/${meta.sharedDriveRootFolderId}`,
-              sharedDriveOwnerEmail: meta.sharedDriveOwnerEmail || BOOTSTRAP_ADMIN_EMAIL
+              sharedDriveOwnerEmail: meta.sharedDriveOwnerEmail || BOOTSTRAP_ADMIN_EMAIL,
+              sharedYearFolderIds: meta.sharedYearFolderIds
             });
           } else {
             setSharedDriveConfig(null);
@@ -568,7 +1038,7 @@ export default function App() {
         return;
       }
       syncSessionRef.current = session;
-      if (hasPendingOutgoingSyncRef.current) {
+      if (hasPendingOutgoingSyncRef.current && syncModeRef.current === 'auto_bidirectional') {
         scheduleOutgoingSync(0);
       }
     }).catch((err: unknown) => {
@@ -598,7 +1068,26 @@ export default function App() {
     };
   }, [firebaseUser?.uid, firebaseUser?.emailVerified]);
 
-  // 本機任何實質編修（指派承辦人/階段推進/新增/編輯/刪除/核銷/預算異動）立即或防抖差異上傳至 Firestore
+  // 自動偵測並整併因 Google Sheets 日期轉型（如 116-08-01 vs 0116-08-01）產生的重複採購案卡片
+  useEffect(() => {
+    const deduped = deduplicateDateCoercedCases(cases);
+    if (deduped.removedDuplicateIds.length === 0 && deduped.updatedSurvivingIds.length === 0) {
+      return;
+    }
+    const canPersistCleanup = workspaceAccessRef.current.permissions.canDeleteCase;
+    if (deduped.removedDuplicateIds.length > 0 && canPersistCleanup) {
+      markPendingDeletedCaseIds(deduped.removedDuplicateIds);
+    }
+    replaceAllCases(deduped.cases, {
+      markDirty: false,
+      ...(canPersistCleanup ? { dirtyIds: deduped.updatedSurvivingIds } : {})
+    });
+    setSelectedCaseId((prev) =>
+      deduped.cases.some((c) => c.id === prev) ? prev : deduped.cases[0]?.id || ''
+    );
+  }, [cases]);
+
+  // 本機任何實質編修（指派承辦人/階段推進/新增/編輯/刪除/核銷/預算異動）依目前模式決定「暫存待手動變更存儲」或「背景即時自動雙向同步」
   useEffect(() => {
     const caseChanged = localMutationSeq !== prevCaseMutationSeqRef.current;
     const budgetChanged = localBudgetMutationSeq !== prevBudgetMutationSeqRef.current;
@@ -608,28 +1097,40 @@ export default function App() {
 
     if (caseChanged) {
       prevCaseMutationSeqRef.current = localMutationSeq;
-      scheduleOutgoingSync(0);
-      return;
+      hasPendingOutgoingSyncRef.current = true;
+      lastSyncErrorWasPermissionRef.current = false;
+      if (syncModeRef.current === 'auto_bidirectional') {
+        scheduleOutgoingSync(0);
+      }
     }
 
     if (budgetChanged) {
       prevBudgetMutationSeqRef.current = localBudgetMutationSeq;
-      scheduleOutgoingSync(200);
-      return;
+      hasPendingOutgoingSyncRef.current = true;
+      lastSyncErrorWasPermissionRef.current = false;
+      if (!caseChanged && syncModeRef.current === 'auto_bidirectional') {
+        scheduleOutgoingSync(200);
+      }
     }
 
     if (metaChanged) {
       prevMetaSyncRef.current = { createdSheetUrl, lastDriveSyncAt };
-      if (!isApplyingRemoteRef.current) {
-        scheduleOutgoingSync(200);
+      if (!isApplyingRemoteRef.current && !caseChanged && !budgetChanged) {
+        hasPendingOutgoingSyncRef.current = true;
+        if (syncModeRef.current === 'auto_bidirectional') {
+          scheduleOutgoingSync(200);
+        }
       }
     }
   }, [localMutationSeq, localBudgetMutationSeq, createdSheetUrl, lastDriveSyncAt]);
 
-  // 步驟 3 防呆機制：頁面關閉／重整／切換分頁前檢查未同步異動並主動沖刷或提示確認
+  // 步驟 3 防呆機制：頁面關閉／重整／切換分頁前檢查未存儲變更；手動存儲模式下僅在關閉／重整前攔截提醒，絕不擅自背景上傳
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
     const flushIfNeeded = () => {
+      if (syncModeRef.current !== 'auto_bidirectional') {
+        return;
+      }
       if (lastSyncErrorWasPermissionRef.current) {
         return;
       }
@@ -647,6 +1148,7 @@ export default function App() {
     };
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       const hasUnsyncedWork =
+        pendingCloudCountsRef.current.totalCount > 0 ||
         pendingDirtyIdsRef.current.size > 0 ||
         hasPendingOutgoingSyncRef.current ||
         Boolean(outgoingFlushTimerRef.current) ||
@@ -805,14 +1307,37 @@ export default function App() {
     void executeGoogleSignIn();
   };
 
-  const handleForceCloudSync = async () => {
+  const handleChangeSyncMode = (nextMode: CloudSyncMode) => {
+    saveCloudSyncMode(nextMode);
+    setSyncMode(nextMode);
+    if (nextMode === 'auto_bidirectional') {
+      showToast('已啟用「背景即時雙向自動同步」模式，後續編修將自動背景同步至團隊雲端。', 'success');
+      if (
+        (pendingCloudCountsRef.current.totalCount > 0 || hasPendingOutgoingSyncRef.current) &&
+        syncSessionRef.current
+      ) {
+        scheduleOutgoingSync(0);
+      }
+    } else {
+      if (outgoingFlushTimerRef.current) {
+        clearTimeout(outgoingFlushTimerRef.current);
+        outgoingFlushTimerRef.current = null;
+      }
+      showToast(
+        '已切換為「手動變更存儲為主」模式（暫停背景雙向自動同步），編修後請點擊右上「變更存儲」按鈕寫入雲端。',
+        'info'
+      );
+    }
+  };
+
+  const handleForceCloudSync = async (): Promise<boolean> => {
     if (!firebaseUser) {
       handleGoogleSignIn();
-      return;
+      return false;
     }
     if (!syncSessionRef.current) {
       showToast('團隊雲端同步連線尚未就緒，請稍候或確認帳號權限狀態。', 'info');
-      return;
+      return false;
     }
     setIsCloudSyncing(true);
     lastSyncErrorWasPermissionRef.current = false;
@@ -820,22 +1345,77 @@ export default function App() {
       const res = await syncSessionRef.current.forceSyncNow(latestSnapshotRef.current);
       if (res.error) {
         if (
+          (res.skippedPermissionItems && res.skippedPermissionItems.length > 0) ||
           res.error.toLowerCase().includes('missing or insufficient permissions') ||
-          res.error.toLowerCase().includes('permission-denied')
+          res.error.toLowerCase().includes('permission-denied') ||
+          res.error.includes('權限不足') ||
+          res.error.includes('無權')
         ) {
           lastSyncErrorWasPermissionRef.current = true;
         }
-        showToast(`雲端雙向同步失敗：${res.error}`, 'error');
-      } else {
-        hasPendingOutgoingSyncRef.current = false;
-        lastSyncErrorWasPermissionRef.current = false;
-        showToast(
-          `已完成雙向同步（上傳 ${res.uploadedCases} 件異動／${res.uploadedBudgets} 筆預算，目前團隊雲端共 ${res.cloudCases} 件採購案、${res.cloudBudgets} 筆預算）！`,
-          'success'
-        );
+        showToast(`變更存儲寫入雲端失敗：${res.error}`, 'error');
+        return false;
       }
+
+      hasPendingOutgoingSyncRef.current = false;
+      lastSyncErrorWasPermissionRef.current = false;
+
+      if (sheetSyncTimerRef.current) {
+        clearTimeout(sheetSyncTimerRef.current);
+        sheetSyncTimerRef.current = null;
+      }
+
+      const activeToken = getCachedAccessToken() || accessTokenRef.current;
+      if (activeToken) {
+        const sheetId = await resolveBoundSpreadsheetId(activeToken);
+        if (sheetId) {
+          const sheetRes = await syncBoundGoogleSheetInPlace(activeToken, sheetId);
+          if (sheetRes.ok) {
+            showToast(
+              `已完成「變更存儲」！已同步寫入團隊雲端（處理 ${res.uploadedCases} 件採購異動、${res.uploadedBudgets} 筆預算；共 ${res.cloudCases} 件）並原地更新 Google Sheet 總控庫 6 大工作表！`,
+              'success',
+              sheetRes.spreadsheetUrl
+                ? { url: sheetRes.spreadsheetUrl, label: '開啟總控 Sheet' }
+                : undefined
+            );
+            return true;
+          }
+
+          const rawSheetErr = sheetRes.error || '寫入權限不足或授權已過期';
+          if (rawSheetErr.includes('GOOGLE_AUTH_EXPIRED') || rawSheetErr.includes('GOOGLE_SCOPE_MISSING')) {
+            const isScopeMissing = rawSheetErr.includes('GOOGLE_SCOPE_MISSING');
+            showToast(
+              isScopeMissing
+                ? `Firestore 團隊雲端已儲存（共 ${res.cloudCases} 件），但 Google Sheet 缺少試算表授權權限，請點擊右側按鈕重新授權。`
+                : `Firestore 團隊雲端已儲存（共 ${res.cloudCases} 件），但 Google OAuth 憑證已過期，請重新授權後同步總控 Sheet。`,
+              'error',
+              {
+                label: '立即重新授權 Google',
+                onClick: () => {
+                  setToast(null);
+                  void executeGoogleSignIn({ forceConsent: true });
+                }
+              }
+            );
+            return true;
+          }
+
+          showToast(
+            `Firestore 團隊雲端已儲存（共 ${res.cloudCases} 件），但總控 Google Sheet 寫入失敗：${rawSheetErr}（請確認管理員已分享總控表編輯權限）。`,
+            'error'
+          );
+          return true;
+        }
+      }
+
+      showToast(
+        `已完成「變更存儲」，以目前最終內容寫入團隊雲端（處理 ${res.uploadedCases} 件採購異動、${res.uploadedBudgets} 筆預算；目前雲端共 ${res.cloudCases} 件採購案、${res.cloudBudgets} 筆預算）！`,
+        'success'
+      );
+      return true;
     } catch (err: any) {
-      showToast(`雲端雙向同步失敗：${err?.message || '請確認網路連線'}`, 'error');
+      showToast(`變更存儲寫入雲端失敗：${err?.message || '請確認網路連線'}`, 'error');
+      return false;
     } finally {
       setIsCloudSyncing(false);
     }
@@ -870,8 +1450,24 @@ export default function App() {
           } else {
             hasPendingOutgoingSyncRef.current = false;
             lastSyncErrorWasPermissionRef.current = false;
+            let finalCasesCount = res.cloudCases;
+            let finalBudgetsCount = res.cloudBudgets;
+            const liveToken = getCachedAccessToken() || accessTokenRef.current;
+            if (liveToken) {
+              const drivePull = await pullFromJBlackSharedDriveAndSheet(liveToken, {
+                baseCases: res.cases,
+                baseBudgets: res.budgets,
+                sheetUrlOverride: res.sheetUrl,
+                sharedRootIdOverride: res.sharedDriveRootFolderId,
+                ownerEmailOverride: res.sharedDriveOwnerEmail
+              }).catch(() => null);
+              if (drivePull) {
+                finalCasesCount = Math.max(finalCasesCount, drivePull.totalCases);
+                finalBudgetsCount = Math.max(finalBudgetsCount, drivePull.totalBudgets);
+              }
+            }
             showToast(
-              `已從雲端重新載入最新進度（共 ${res.cloudCases} 件採購案、${res.cloudBudgets} 筆預算）！`,
+              `已從團隊雲端重新載入最新進度（共 ${finalCasesCount} 件採購案、${finalBudgetsCount} 筆預算）！`,
               'success'
             );
           }
@@ -926,8 +1522,11 @@ export default function App() {
           approvedCases,
           discardedIds
         );
-        if (res.error) {
-          showToast(`部分變更上傳失敗：${res.error}`, 'error');
+        if (res.error || res.failedCases > 0) {
+          showToast(
+            `部分變更上傳失敗：${res.error || `尚有 ${res.failedCases} 件未完成同步`}`,
+            'error'
+          );
           return;
         }
         hasPendingOutgoingSyncRef.current = false;
@@ -953,9 +1552,23 @@ export default function App() {
           return;
         }
         hasPendingOutgoingSyncRef.current = false;
+        let finalCasesCount = res.cloudCases;
+        const liveToken = getCachedAccessToken() || accessTokenRef.current;
+        if (liveToken) {
+          const drivePull = await pullFromJBlackSharedDriveAndSheet(liveToken, {
+            baseCases: res.cases,
+            baseBudgets: res.budgets,
+            sheetUrlOverride: res.sheetUrl,
+            sharedRootIdOverride: res.sharedDriveRootFolderId,
+            ownerEmailOverride: res.sharedDriveOwnerEmail
+          }).catch(() => null);
+          if (drivePull) {
+            finalCasesCount = Math.max(finalCasesCount, drivePull.totalCases);
+          }
+        }
         setSyncConsentState({ isOpen: false, mode: 'hydration_conflict', items: [] });
         showToast(
-          `已改以雲端最新資料為準（共 ${res.cloudCases} 件採購案），並捨棄本機暫存！`,
+          `已改以雲端最新資料為準（共 ${finalCasesCount} 件採購案），並捨棄本機暫存！`,
           'success'
         );
       } catch (err: any) {
@@ -988,16 +1601,24 @@ export default function App() {
             );
             return;
           }
+          const latestCounts = loadPendingCloudChangeCounts();
+          if (latestCounts.totalCount > 0) {
+            const extraRes = await syncSessionRef.current.forceSyncNow(latestSnapshotRef.current);
+            if (extraRes.error) {
+              showToast(`登出前變更存儲失敗：${extraRes.error}`, 'error');
+              return;
+            }
+          }
         } else {
-          const pushRes = await syncSessionRef.current.pushDiff(latestSnapshotRef.current);
+          const pushRes = await syncSessionRef.current.forceSyncNow(latestSnapshotRef.current);
           if (pushRes.error) {
-            showToast(`登出前上傳失敗：${pushRes.error}`, 'error');
+            showToast(`登出前變更存儲失敗：${pushRes.error}`, 'error');
             return;
           }
         }
         await executeActualSignOut();
       } catch (err: any) {
-        showToast(`登出前上傳失敗：${err?.message || '請確認網路連線'}`, 'error');
+        showToast(`登出前變更存儲失敗：${err?.message || '請確認網路連線'}`, 'error');
       } finally {
         setIsCloudSyncing(false);
       }
@@ -1009,7 +1630,7 @@ export default function App() {
         if (syncSessionRef.current) {
           await syncSessionRef.current.discardLocalAndPullFromCloud();
         } else {
-          clearPendingDirtyCaseIds();
+          clearAllPendingCloudChanges();
         }
         await executeActualSignOut();
       } finally {
@@ -1122,44 +1743,98 @@ export default function App() {
       return { rootId: undefined, config: sharedDriveConfig };
     };
 
-    /** 建立／寫入 Google Drive 前的防呆檢核：非管理員團隊成員若未綁定共用總目錄，絕不退回寫入個人硬碟 */
+    /** 建立／寫入 Google Drive 前的防呆檢核：非管理員團隊成員若未綁定共用總目錄，先主動探索與我共用之總目錄／116年度採購案，絕不退回寫入個人硬碟 */
     const ensureTeamDriveTargetReady = async (
-      actionLabel: string
+      actionLabel: string,
+      options?: { allowSharedYearDiscovery?: boolean }
     ): Promise<{
       ok: boolean;
       sharedRootId?: string;
       requireSharedTeamRoot: boolean;
       ownerEmail: string;
+      sharedYearFolderIds?: Record<string, string>;
     }> => {
-      const { rootId, config } = await resolveEffectiveSharedDriveRootId();
+      const { rootId: initialRootId, config } = await resolveEffectiveSharedDriveRootId();
+      let effectiveRootId = initialRootId;
       const isTeamNonAdmin =
         workspaceAccess.status === 'authorized' && workspaceAccess.role !== 'admin';
 
-      if (isTeamNonAdmin && !rootId) {
+      if (isTeamNonAdmin && !effectiveRootId) {
+        const cachedToken = getCachedAccessToken();
+        if (cachedToken) {
+          const discoveredRoot = await findSharedTeamRootForNonAdmin(
+            cachedToken,
+            config?.sharedDriveOwnerEmail
+          ).catch(() => null);
+          if (discoveredRoot?.id) {
+            effectiveRootId = discoveredRoot.id;
+            setSharedDriveConfig((prev) =>
+              prev?.sharedDriveRootFolderId
+                ? prev
+                : {
+                    sharedDriveRootFolderId: discoveredRoot.id,
+                    sharedDriveRootFolderUrl: discoveredRoot.url,
+                    sharedDriveOwnerEmail:
+                      discoveredRoot.ownerEmail ||
+                      config?.sharedDriveOwnerEmail ||
+                      BOOTSTRAP_ADMIN_EMAIL,
+                    sharedYearFolderIds: prev?.sharedYearFolderIds
+                  }
+            );
+          } else {
+            const sharedYears = await findSharedTeamYearFoldersForNonAdmin(
+              cachedToken,
+              config?.sharedDriveOwnerEmail
+            ).catch(() => []);
+            if (sharedYears.length > 0 || options?.allowSharedYearDiscovery) {
+              return {
+                ok: true,
+                sharedRootId: undefined,
+                requireSharedTeamRoot: true,
+                ownerEmail: config?.sharedDriveOwnerEmail || BOOTSTRAP_ADMIN_EMAIL,
+                sharedYearFolderIds: config?.sharedYearFolderIds
+              };
+            }
+          }
+        } else if (options?.allowSharedYearDiscovery) {
+          return {
+            ok: true,
+            sharedRootId: undefined,
+            requireSharedTeamRoot: true,
+            ownerEmail: config?.sharedDriveOwnerEmail || BOOTSTRAP_ADMIN_EMAIL,
+            sharedYearFolderIds: config?.sharedYearFolderIds
+          };
+        }
+      }
+
+      if (isTeamNonAdmin && !effectiveRootId) {
         showToast(
-          `無法執行「${actionLabel}」：管理員（${BOOTSTRAP_ADMIN_EMAIL}）尚未啟用「團隊共用 Google Drive 總目錄」綁定！為避免檔案落入您的個人雲端硬碟，系統已自動攔截；請管理員開啟「權限管理」點擊「一鍵啟用／同步全體成員共用 Drive 寫入權限」（若您使用公開網址，請確認管理員已 Publish 最新版本）。`,
+          `無法執行「${actionLabel}」：管理員（${BOOTSTRAP_ADMIN_EMAIL}）尚未共用「📁 採購管理總目錄」或「📁 116年度採購案」！為避免檔案落入您的個人雲端硬碟，系統已自動攔截；請管理員於「權限管理」同步共用權限後再試。`,
           'error'
         );
         return {
           ok: false,
           sharedRootId: undefined,
           requireSharedTeamRoot: true,
-          ownerEmail: BOOTSTRAP_ADMIN_EMAIL
+          ownerEmail: BOOTSTRAP_ADMIN_EMAIL,
+          sharedYearFolderIds: config?.sharedYearFolderIds
         };
       }
 
       return {
         ok: true,
-        sharedRootId: rootId,
+        sharedRootId: effectiveRootId,
         requireSharedTeamRoot: isTeamNonAdmin,
-        ownerEmail: config?.sharedDriveOwnerEmail || BOOTSTRAP_ADMIN_EMAIL
+        ownerEmail: config?.sharedDriveOwnerEmail || BOOTSTRAP_ADMIN_EMAIL,
+        sharedYearFolderIds: config?.sharedYearFolderIds
       };
     };
 
     const buildTeamDrivePermissionOptions = (
       caseLike?: Pick<ProcurementCase, 'createdByEmail' | 'assignedToEmail'>,
       ownerEmailOverride?: string,
-      requireSharedTeamRoot?: boolean
+      requireSharedTeamRoot?: boolean,
+      preferredYearFolderIdsOverride?: Record<string, string>
     ) => ({
       members: teamMembers,
       ownerOrAssigneeEmails: [
@@ -1167,14 +1842,520 @@ export default function App() {
         caseLike?.createdByEmail || '',
         caseLike?.assignedToEmail || ''
       ].filter(Boolean),
-      requireSharedTeamRoot
+      requireSharedTeamRoot,
+      preferredYearFolderIds:
+        preferredYearFolderIdsOverride || sharedDriveConfig?.sharedYearFolderIds
     });
+
+    const recordCanonicalYearFolderIfNeeded = async (
+      yearLabel: string,
+      yearFolderId?: string
+    ) => {
+      if (!yearLabel || !yearFolderId) return;
+      if (sharedDriveConfig?.sharedYearFolderIds?.[yearLabel] === yearFolderId) return;
+      setSharedDriveConfig((prev) =>
+        prev
+          ? {
+              ...prev,
+              sharedYearFolderIds: {
+                ...(prev.sharedYearFolderIds || {}),
+                [yearLabel]: yearFolderId
+              }
+            }
+          : prev
+      );
+      if (firebaseUser?.emailVerified && workspaceAccess.status === 'authorized') {
+        await saveSharedYearFolderMapping(yearLabel, yearFolderId);
+      }
+    };
+
+    /** 以管理員 J Black 共用「採購管理總目錄」與總控 Google Sheet 為單一權威來源，唯讀補齊尚缺的案件與預算至目前工作區（不回寫他人案件） */
+    const pullFromJBlackSharedDriveAndSheet = async (
+      activeToken: string,
+      options?: {
+        baseCases?: ProcurementCase[];
+        baseBudgets?: BudgetItem[];
+        sheetUrlOverride?: string;
+        sharedRootIdOverride?: string;
+        ownerEmailOverride?: string;
+      }
+    ): Promise<{
+      importedCount: number;
+      mergedBudgetsCount: number;
+      totalCases: number;
+      totalBudgets: number;
+    }> => {
+      const snapshot = latestSnapshotRef.current;
+      const effectiveCases = options?.baseCases ?? snapshot.cases;
+      const effectiveBudgets = options?.baseBudgets ?? snapshot.budgets;
+      const effectiveSheetUrl = options?.sheetUrlOverride ?? snapshot.sheetUrl;
+      const resolvedRoot = options?.sharedRootIdOverride
+        ? { rootId: options.sharedRootIdOverride, config: sharedDriveConfigRef.current }
+        : await resolveEffectiveSharedDriveRootId();
+      const rootId = resolvedRoot.rootId;
+      const isTeamNonAdmin =
+        workspaceAccessRef.current.status === 'authorized' &&
+        workspaceAccessRef.current.role !== 'admin';
+
+      const recoverRes = await recoverCasesFromDrive(
+        activeToken,
+        effectiveCases,
+        effectiveBudgets,
+        rootId,
+        {
+          requireSharedTeamRoot: isTeamNonAdmin,
+          preferredSpreadsheetUrl: effectiveSheetUrl,
+          teamMembers: latestTeamMembersRef.current,
+          sharedDriveOwnerEmail:
+            options?.ownerEmailOverride ||
+            resolvedRoot.config?.sharedDriveOwnerEmail ||
+            BOOTSTRAP_ADMIN_EMAIL
+        }
+      );
+
+      if (recoverRes.discoveredRootFolderId && !sharedDriveConfigRef.current?.sharedDriveRootFolderId) {
+        setSharedDriveConfig((prev) =>
+          prev?.sharedDriveRootFolderId
+            ? prev
+            : {
+                sharedDriveRootFolderId: recoverRes.discoveredRootFolderId!,
+                sharedDriveRootFolderUrl:
+                  recoverRes.discoveredRootFolderUrl ||
+                  `https://drive.google.com/drive/folders/${recoverRes.discoveredRootFolderId}`,
+                sharedDriveOwnerEmail:
+                  options?.ownerEmailOverride || BOOTSTRAP_ADMIN_EMAIL,
+                sharedYearFolderIds: prev?.sharedYearFolderIds
+              }
+        );
+      }
+
+      let mergedBudgets = effectiveBudgets;
+      let mergedBudgetsCount = 0;
+      if (recoverRes.recoveredBudgets && recoverRes.recoveredBudgets.length > 0) {
+        const seenBudgetIds = new Set(effectiveBudgets.map((b) => b.id));
+        const seenBudgetCodes = new Set(
+          effectiveBudgets.map((b) => `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`)
+        );
+        const missingBudgets = recoverRes.recoveredBudgets.filter((b) => {
+          const codeKey = `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`;
+          if (seenBudgetIds.has(b.id) || seenBudgetCodes.has(codeKey)) return false;
+          seenBudgetIds.add(b.id);
+          seenBudgetCodes.add(codeKey);
+          return true;
+        });
+        if (missingBudgets.length > 0) {
+          mergedBudgets = [...effectiveBudgets, ...missingBudgets];
+          mergedBudgetsCount = missingBudgets.length;
+          replaceAllBudgets(mergedBudgets, { markDirty: false });
+        }
+      }
+
+      const normKey = (val?: string) =>
+        normalizeSheetCaseNumberText(val)
+          .replace(/\s+/g, '')
+          .toLowerCase();
+
+      const lastHistoryByCaseKey = new Map<string, CaseHistoryEntry>();
+      const sortedHistory = [...snapshot.caseHistory].sort(
+        (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime()
+      );
+      for (const h of sortedHistory) {
+        const k = normKey(h.caseNumber);
+        if (k) lastHistoryByCaseKey.set(k, h);
+      }
+      const lastDeletedTsByCaseKey = new Map<string, number>();
+      for (const [k, entry] of lastHistoryByCaseKey.entries()) {
+        if (entry.action === 'deleted') {
+          const ts = new Date(entry.timestamp || 0).getTime();
+          lastDeletedTsByCaseKey.set(k, Number.isFinite(ts) ? ts : 0);
+        }
+      }
+
+      const pendingDeletedIds = loadPendingDeletedCaseIds();
+      const existingIdSet = new Set(effectiveCases.map((c) => c.id));
+      const existingNumberSet = new Set(
+        effectiveCases.map((c) => normKey(c.caseNumber)).filter(Boolean)
+      );
+      const eligibleRecovered = recoverRes.recoveredCases.filter((rc) => {
+        const k = normKey(rc.caseNumber);
+        if (pendingDeletedIds.has(rc.id) || existingIdSet.has(rc.id) || (k && existingNumberSet.has(k))) {
+          return false;
+        }
+        if (k && lastDeletedTsByCaseKey.has(k)) {
+          const deletedTs = lastDeletedTsByCaseKey.get(k) || 0;
+          const folderTimingStr = recoverRes.folderTimingsByCaseId?.[rc.id];
+          const folderTs = folderTimingStr ? new Date(folderTimingStr).getTime() : 0;
+          const isNewerFolder = Number.isFinite(folderTs) && folderTs > deletedTs;
+          const hasActiveSheetRow = Boolean(rc.memo?.includes('總控試算表'));
+          if (!isNewerFolder && !hasActiveSheetRow) return false;
+        }
+        return true;
+      });
+
+      if (recoverRes.spreadsheetUrl && !effectiveSheetUrl) {
+        prevMetaSyncRef.current = {
+          ...prevMetaSyncRef.current,
+          createdSheetUrl: recoverRes.spreadsheetUrl
+        };
+        setCreatedSheetUrl(recoverRes.spreadsheetUrl);
+      }
+
+      let mergedCases = effectiveCases;
+      let totalImported = 0;
+      if (eligibleRecovered.length > 0) {
+        mergedCases = replaceAllCases([...effectiveCases, ...eligibleRecovered], {
+          markDirty: false
+        });
+        totalImported += eligibleRecovered.length;
+      }
+
+      // 補充讀取 Sheet 總控庫 Case_Master 中尚未建立 Drive 資料夾之案件列（唯讀合併，不覆蓋本機已編輯或已刪除）
+      const sheetIdForPull =
+        extractSpreadsheetIdFromUrl(recoverRes.spreadsheetUrl || effectiveSheetUrl);
+      if (sheetIdForPull) {
+        const sheetSnap = await readProcurementMasterSheetSnapshot(sheetIdForPull, activeToken).catch(
+          () => null
+        );
+        if (sheetSnap) {
+          const reconciledSheet = reconcileSheetCaseMasterWithAppCases({
+            sheetSnapshot: sheetSnap,
+            currentCases: mergedCases,
+            currentBudgets: mergedBudgets,
+            caseHistory: snapshot.caseHistory,
+            dirtyCaseIds: loadPendingDirtyCaseIds(),
+            deletedCaseIds: loadPendingDeletedCaseIds(),
+            fallbackActor: {
+              email:
+                options?.ownerEmailOverride ||
+                resolvedRoot.config?.sharedDriveOwnerEmail ||
+                BOOTSTRAP_ADMIN_EMAIL
+            }
+          });
+          if (reconciledSheet.addedBudgetsCount > 0) {
+            mergedBudgets = reconciledSheet.mergedBudgets;
+            mergedBudgetsCount += reconciledSheet.addedBudgetsCount;
+            replaceAllBudgets(mergedBudgets, { markDirty: false });
+          }
+          if (
+            reconciledSheet.removedDuplicateIds.length > 0 &&
+            workspaceAccessRef.current.permissions.canDeleteCase
+          ) {
+            markPendingDeletedCaseIds(reconciledSheet.removedDuplicateIds);
+          }
+          if (
+            reconciledSheet.addedFromSheetCount > 0 ||
+            reconciledSheet.updatedFromSheetCount > 0 ||
+            reconciledSheet.removedDuplicateIds.length > 0
+          ) {
+            mergedCases = replaceAllCases(reconciledSheet.mergedCases, {
+              markDirty: false
+            });
+            totalImported += reconciledSheet.addedFromSheetCount;
+          }
+        }
+      }
+
+      const postPullDeduped = deduplicateDateCoercedCases(mergedCases);
+      if (
+        postPullDeduped.removedDuplicateIds.length > 0 ||
+        postPullDeduped.updatedSurvivingIds.length > 0
+      ) {
+        mergedCases = replaceAllCases(postPullDeduped.cases, {
+          markDirty: false
+        });
+      }
+
+      if (mergedCases.length > 0 && (!selectedCaseId || !mergedCases.some((c) => c.id === selectedCaseId))) {
+        setSelectedCaseId(mergedCases[0]?.id || '');
+      }
+
+      return {
+        importedCount: totalImported,
+        mergedBudgetsCount,
+        totalCases: mergedCases.length,
+        totalBudgets: mergedBudgets.length
+      };
+    };
+
+    const pullFromJBlackSharedDriveAndSheetRef = useRef(pullFromJBlackSharedDriveAndSheet);
+    pullFromJBlackSharedDriveAndSheetRef.current = pullFromJBlackSharedDriveAndSheet;
+
+    /** 整理／整併 Google Drive 各年度資料夾後，將僅存於 Drive 但尚未進入 5 大階段看板之案件自動補回（自動排除已刪除歷程之案件） */
+    const syncConsolidatedDriveCasesToKanban = async (
+      activeToken: string,
+      rootFolderId: string,
+      updatedFolderLinks: Array<{ caseId: string; folderId: string; folderUrl: string }>
+    ): Promise<{
+      importedCount: number;
+      backfilledCount: number;
+      skippedDeletedCount: number;
+      syncError?: string;
+    }> => {
+      const snapshot = latestSnapshotRef.current;
+      const folderLinkMap = new Map(updatedFolderLinks.map((u) => [u.caseId, u]));
+      const baseCasesWithUpdatedFolders = snapshot.cases.map((c) => {
+        const u = folderLinkMap.get(c.id);
+        return u
+          ? { ...c, driveRootFolderId: u.folderId, driveRootFolderUrl: u.folderUrl }
+          : c;
+      });
+
+      const recoverRes = await recoverCasesFromDrive(
+        activeToken,
+        baseCasesWithUpdatedFolders,
+        snapshot.budgets,
+        rootFolderId,
+        {
+          requireSharedTeamRoot: false,
+          preferredSpreadsheetUrl: snapshot.sheetUrl,
+          teamMembers: latestTeamMembersRef.current,
+          sharedDriveOwnerEmail: sharedDriveConfig?.sharedDriveOwnerEmail || BOOTSTRAP_ADMIN_EMAIL
+        }
+      );
+
+      let syncedBudgets = snapshot.budgets;
+      let importedBudgetsCount = 0;
+      if (recoverRes.recoveredBudgets && recoverRes.recoveredBudgets.length > 0) {
+        const seenBudgetIds = new Set(snapshot.budgets.map((b) => b.id));
+        const seenBudgetCodes = new Set(
+          snapshot.budgets.map((b) => `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`)
+        );
+        const missingBudgets = recoverRes.recoveredBudgets.filter((b) => {
+          const codeKey = `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`;
+          if (seenBudgetIds.has(b.id) || seenBudgetCodes.has(codeKey)) return false;
+          seenBudgetIds.add(b.id);
+          seenBudgetCodes.add(codeKey);
+          return true;
+        });
+        if (missingBudgets.length > 0) {
+          syncedBudgets = [...snapshot.budgets, ...missingBudgets];
+          importedBudgetsCount = missingBudgets.length;
+          replaceAllBudgets(syncedBudgets, {
+            markDirty: false,
+            dirtyIds: missingBudgets.map((b) => b.id)
+          });
+        }
+      }
+
+      if (recoverRes.spreadsheetUrl && !snapshot.sheetUrl) {
+        setCreatedSheetUrl(recoverRes.spreadsheetUrl);
+        if (workspaceAccessRef.current.permissions.canExportWorkspace) {
+          await repository.saveMeta({ sheetUrl: recoverRes.spreadsheetUrl });
+        }
+      }
+
+      const backfillMap = new Map(recoverRes.backfillAssignees.map((b) => [b.caseId, b]));
+      let backfilledCount = 0;
+      const baseCasesWithBackfills = baseCasesWithUpdatedFolders.map((c) => {
+        const hit = backfillMap.get(c.id);
+        if (!hit) return c;
+        const currentAssignedEmail = normalizeEmail(c.assignedToEmail);
+        const currentAssignedName = c.assignedToName?.trim() || '';
+        const incomingAssignedEmail = normalizeEmail(hit.assignedToEmail);
+        const incomingAssignedName = hit.assignedToName?.trim() || '';
+        const isAdminPlaceholder =
+          Boolean(c.memo?.includes('自動掃描還原')) &&
+          currentAssignedEmail === BOOTSTRAP_ADMIN_EMAIL &&
+          Boolean(incomingAssignedEmail && incomingAssignedEmail !== BOOTSTRAP_ADMIN_EMAIL);
+        const canBackfillAssignee =
+          !currentAssignedEmail || !currentAssignedName || isAdminPlaceholder;
+
+        const nextAssignedEmail = canBackfillAssignee
+          ? incomingAssignedEmail || currentAssignedEmail || undefined
+          : currentAssignedEmail || undefined;
+        const nextAssignedName = canBackfillAssignee
+          ? incomingAssignedName || currentAssignedName || undefined
+          : currentAssignedName || undefined;
+        const nextCreatedByEmail =
+          normalizeEmail(c.createdByEmail) || normalizeEmail(hit.createdByEmail) || undefined;
+        const nextCreatedByName =
+          c.createdByName?.trim() || hit.createdByName?.trim() || undefined;
+
+        if (
+          nextAssignedEmail === c.assignedToEmail &&
+          nextAssignedName === c.assignedToName &&
+          nextCreatedByEmail === c.createdByEmail &&
+          nextCreatedByName === c.createdByName
+        ) {
+          return c;
+        }
+        backfilledCount += 1;
+        return {
+          ...c,
+          assignedToEmail: nextAssignedEmail,
+          assignedToName: nextAssignedName,
+          createdByEmail: nextCreatedByEmail,
+          createdByName: nextCreatedByName
+        };
+      });
+
+      const normKey = (val?: string) =>
+        normalizeSheetCaseNumberText(val)
+          .replace(/\s+/g, '')
+          .toLowerCase();
+
+      const lastHistoryByCaseKey = new Map<string, CaseHistoryEntry>();
+      const sortedHistory = [...snapshot.caseHistory].sort(
+        (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime()
+      );
+      for (const h of sortedHistory) {
+        const k = normKey(h.caseNumber);
+        if (k) lastHistoryByCaseKey.set(k, h);
+      }
+
+      const lastDeletedTsByCaseKey = new Map<string, number>();
+      for (const [k, entry] of lastHistoryByCaseKey.entries()) {
+        if (entry.action === 'deleted') {
+          const ts = new Date(entry.timestamp || 0).getTime();
+          lastDeletedTsByCaseKey.set(k, Number.isFinite(ts) ? ts : 0);
+        }
+      }
+
+      const pendingDeletedIds = loadPendingDeletedCaseIds();
+      const existingIdSet = new Set(baseCasesWithBackfills.map((c) => c.id));
+      const existingNumberSet = new Set(
+        baseCasesWithBackfills.map((c) => normKey(c.caseNumber)).filter(Boolean)
+      );
+
+      let skippedDeletedCount = 0;
+      const eligibleRecovered = recoverRes.recoveredCases.filter((rc) => {
+        const k = normKey(rc.caseNumber);
+        if (pendingDeletedIds.has(rc.id) || existingIdSet.has(rc.id) || (k && existingNumberSet.has(k))) {
+          return false;
+        }
+        if (k && lastDeletedTsByCaseKey.has(k)) {
+          const deletedTs = lastDeletedTsByCaseKey.get(k) || 0;
+          const folderTimingStr = recoverRes.folderTimingsByCaseId?.[rc.id];
+          const folderTs = folderTimingStr ? new Date(folderTimingStr).getTime() : 0;
+          const isNewerFolder = Number.isFinite(folderTs) && folderTs > deletedTs;
+          const hasActiveSheetRow = Boolean(rc.memo?.includes('總控試算表'));
+          if (!isNewerFolder && !hasActiveSheetRow) {
+            skippedDeletedCount += 1;
+            return false;
+          }
+        }
+        return true;
+      });
+
+      const canImportRecovered =
+        eligibleRecovered.length > 0 && workspaceAccess.permissions.canCreateCase;
+      const cloudCaseCount = syncSessionRef.current?.getCloudCaseCount?.() ?? -1;
+      const needsCloudSeedFromExisting =
+        cloudCaseCount === 0 && baseCasesWithBackfills.length > 0;
+
+      if (
+        !canImportRecovered &&
+        backfilledCount === 0 &&
+        importedBudgetsCount === 0 &&
+        !needsCloudSeedFromExisting
+      ) {
+        return { importedCount: 0, backfilledCount: 0, skippedDeletedCount };
+      }
+
+      let mergedCases = baseCasesWithBackfills;
+      let stampedRecovered: ProcurementCase[] = [];
+
+      if (canImportRecovered) {
+        const fallbackUid = firebaseUser?.uid || user?.uid;
+        const fallbackEmail = normalizeEmail(firebaseUser?.email || user?.email);
+        const fallbackName = firebaseUser?.displayName || user?.displayName || undefined;
+        stampedRecovered = eligibleRecovered.map((c) => {
+          const resolvedEmail =
+            normalizeEmail(c.assignedToEmail || c.createdByEmail) || fallbackEmail;
+          const resolvedName =
+            c.assignedToName?.trim() ||
+            c.createdByName?.trim() ||
+            fallbackName ||
+            (resolvedEmail ? resolvedEmail.split('@')[0] : undefined);
+          return {
+            ...c,
+            createdByUid: c.createdByUid || fallbackUid,
+            createdByEmail: c.createdByEmail || resolvedEmail || undefined,
+            createdByName: c.createdByName || resolvedName,
+            assignedToEmail: c.assignedToEmail || resolvedEmail || undefined,
+            assignedToName: c.assignedToName || resolvedName
+          };
+        });
+
+        const changedExistingIds = baseCasesWithBackfills
+          .filter((c) => {
+            const orig = snapshot.cases.find((o) => o.id === c.id);
+            return (
+              !orig ||
+              orig.driveRootFolderId !== c.driveRootFolderId ||
+              orig.driveRootFolderUrl !== c.driveRootFolderUrl ||
+              orig.assignedToEmail !== c.assignedToEmail ||
+              orig.assignedToName !== c.assignedToName ||
+              orig.createdByEmail !== c.createdByEmail ||
+              orig.createdByName !== c.createdByName
+            );
+          })
+          .map((c) => c.id);
+        const combinedPreDedup = [...baseCasesWithBackfills, ...stampedRecovered];
+        const postConsolidateDeduped = deduplicateDateCoercedCases(combinedPreDedup);
+        if (
+          postConsolidateDeduped.removedDuplicateIds.length > 0 &&
+          workspaceAccessRef.current.permissions.canDeleteCase
+        ) {
+          markPendingDeletedCaseIds(postConsolidateDeduped.removedDuplicateIds);
+        }
+        mergedCases = replaceAllCases(postConsolidateDeduped.cases, {
+          markDirty: false,
+          dirtyIds: Array.from(
+            new Set([
+              ...changedExistingIds,
+              ...stampedRecovered.map((c) => c.id),
+              ...postConsolidateDeduped.updatedSurvivingIds
+            ])
+          )
+        });
+        if (!selectedCaseId || !mergedCases.some((c) => c.id === selectedCaseId)) {
+          if (mergedCases[0]) setSelectedCaseId(mergedCases[0].id);
+        }
+      } else if (backfilledCount > 0) {
+        const changedIds = backfillCaseAttributions(recoverRes.backfillAssignees);
+        backfilledCount = changedIds.length;
+        if (changedIds.length > 0) {
+          mergedCases = baseCasesWithBackfills;
+        }
+      }
+
+      if (
+        syncSessionRef.current &&
+        (syncModeRef.current === 'auto_bidirectional' ||
+          workspaceAccessRef.current.role === 'admin')
+      ) {
+        const syncRes = await syncSessionRef.current.forceSyncNow({
+          cases: mergedCases,
+          budgets: syncedBudgets,
+          caseHistory: snapshot.caseHistory,
+          sheetUrl: recoverRes.spreadsheetUrl || snapshot.sheetUrl,
+          lastDriveSyncAt: snapshot.lastDriveSyncAt
+        });
+        if (syncRes.error) {
+          return {
+            importedCount: stampedRecovered.length,
+            backfilledCount,
+            skippedDeletedCount,
+            syncError: syncRes.error
+          };
+        }
+        hasPendingOutgoingSyncRef.current = false;
+      }
+
+      return {
+        importedCount: stampedRecovered.length,
+        backfilledCount,
+        skippedDeletedCount
+      };
+    };
 
     /** 當管理員成功於自己硬碟建立／存取「📁 採購管理總目錄」且團隊尚未綁定時，自動鎖定並同步全體成員寫入權限 */
     const autoBindAdminSharedRootIfNeeded = async (
       rootFolderId: string,
       token: string,
-      overrideMembers?: WorkspaceMember[]
+      overrideMembers?: WorkspaceMember[],
+      extraCanonicalYearFolderIds?: Record<string, string>
     ) => {
       if (
         workspaceAccess.status !== 'authorized' ||
@@ -1201,7 +2382,11 @@ export default function App() {
         const nextConfig: TeamWorkspaceDriveConfig = {
           sharedDriveRootFolderId: res.rootFolderId,
           sharedDriveRootFolderUrl: res.rootFolderUrl,
-          sharedDriveOwnerEmail: ownerEmail
+          sharedDriveOwnerEmail: ownerEmail,
+          sharedYearFolderIds: {
+            ...(res.canonicalYearFolderIds || {}),
+            ...(extraCanonicalYearFolderIds || {})
+          }
         };
         await saveSharedTeamDriveMeta(nextConfig);
         setSharedDriveConfig(nextConfig);
@@ -1210,7 +2395,265 @@ export default function App() {
       }
     };
 
-    // 0-B. 管理員一鍵設定全體團隊成員共用「📁 採購管理總目錄」，並遞迴同步年度子資料夾（如 116年度採購案、115年度採購案）與總控 Google Sheet 寫入權限
+    // 0-B. 管理員一鍵設定全體團隊成員共用「📁 採購管理總目錄」，並遞迴同步年度子資料夾與整理／整併各年度資料夾
+    const runCombinedDriveSetupAndConsolidation = async (
+      activeToken: string,
+      options?: { isAutoStartup?: boolean; customFolderUrlOrId?: string }
+    ) => {
+      if (autoDriveGovernanceInFlightRef.current) return;
+      autoDriveGovernanceInFlightRef.current = true;
+      setIsSyncingSharedDrive(true);
+      setIsConsolidatingDriveFolders(true);
+      if (options?.isAutoStartup) {
+        setIsAutoDriveGovernanceRunning(true);
+      }
+      try {
+        const snapshot = latestSnapshotRef.current;
+        const { rootId: existingRootId } = await resolveEffectiveSharedDriveRootId();
+        const currentMembers = latestTeamMembersRef.current;
+        const discoveredSheetId =
+          extractSpreadsheetIdFromUrl(snapshot.sheetUrl) ||
+          snapshot.cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
+          (await findSharedProcurementSpreadsheet(activeToken, existingRootId).catch(() => null))
+            ?.spreadsheetId ||
+          undefined;
+
+        const parsedCustomRootId = parseDriveFolderIdInput(options?.customFolderUrlOrId || '');
+        const targetRootId = parsedCustomRootId || existingRootId;
+
+        // 1. 先執行一鍵啟用／同步全體成員共用 Google Drive 寫入權限並綁定管理員共用總目錄
+        const setupRes = await setupSharedTeamDriveRoot(
+          activeToken,
+          currentMembers,
+          targetRootId,
+          { spreadsheetId: discoveredSheetId }
+        );
+        if (
+          setupRes.spreadsheetUrl &&
+          !snapshot.sheetUrl &&
+          workspaceAccessRef.current.permissions.canExportWorkspace
+        ) {
+          prevMetaSyncRef.current = {
+            ...prevMetaSyncRef.current,
+            createdSheetUrl: setupRes.spreadsheetUrl
+          };
+          setCreatedSheetUrl(setupRes.spreadsheetUrl);
+          void repository.saveMeta({ sheetUrl: setupRes.spreadsheetUrl });
+        }
+        const ownerEmail = normalizeEmail(
+          user?.email || firebaseUser?.email || BOOTSTRAP_ADMIN_EMAIL
+        );
+        const initialConfig: TeamWorkspaceDriveConfig = {
+          sharedDriveRootFolderId: setupRes.rootFolderId,
+          sharedDriveRootFolderUrl: setupRes.rootFolderUrl,
+          sharedDriveOwnerEmail: ownerEmail,
+          sharedYearFolderIds: setupRes.canonicalYearFolderIds
+        };
+        await saveSharedTeamDriveMeta(initialConfig);
+        setSharedDriveConfig(initialConfig);
+
+        // 2. 緊接著自動整理／整併各年度 Google Drive 資料夾（去重、跨擁有者空夾清理、系統資料庫歸位）
+        const consolidateRes = await consolidateDriveYearFolders(
+          activeToken,
+          setupRes.rootFolderId,
+          latestSnapshotRef.current.cases,
+          buildTeamDrivePermissionOptions(
+            undefined,
+            ownerEmail,
+            false,
+            setupRes.canonicalYearFolderIds
+          )
+        );
+        if (consolidateRes.updatedCaseFolders.length > 0) {
+          bulkUpdateCaseFolders(consolidateRes.updatedCaseFolders);
+        }
+
+        const mergedYearFolderIds = {
+          ...(setupRes.canonicalYearFolderIds || {}),
+          ...(consolidateRes.canonicalYearFolderIds || {})
+        };
+        const finalConfig: TeamWorkspaceDriveConfig = {
+          sharedDriveRootFolderId: setupRes.rootFolderId,
+          sharedDriveRootFolderUrl: setupRes.rootFolderUrl,
+          sharedDriveOwnerEmail: ownerEmail,
+          sharedYearFolderIds: mergedYearFolderIds
+        };
+        await saveSharedTeamDriveMeta(finalConfig);
+        setSharedDriveConfig(finalConfig);
+
+        // 3. 掃描並補齊 Drive 中既有但尚未進入 5 大階段看板之採購案件（自動排除已刪除歷程之案件）
+        const kanbanSyncRes = await syncConsolidatedDriveCasesToKanban(
+          activeToken,
+          setupRes.rootFolderId,
+          consolidateRes.updatedCaseFolders
+        );
+
+        // 4. 雙向同步連結 Firestore /workspaces/tfd_telecom_main/Case_Master ⇄ Google Sheet 總控庫「Case_Master」分頁
+        const sheetCaseMasterRes = await syncSheetCaseMasterWithFirestore(activeToken, {
+          explicitSpreadsheetId: setupRes.spreadsheetId,
+          allowCreateSheetIfMissing: true,
+          forceFirestorePush:
+            (syncSessionRef.current?.getCloudCaseCount?.() ?? -1) === 0 &&
+            latestSnapshotRef.current.cases.length > 0
+        });
+
+        const detailParts: string[] = [];
+        if (setupRes.yearFoldersSynced > 0) detailParts.push(`${setupRes.yearFoldersSynced} 個年度資料夾`);
+        if (setupRes.caseFoldersSynced > 0) detailParts.push(`${setupRes.caseFoldersSynced} 個案件目錄`);
+        if (setupRes.sheetSynced || sheetCaseMasterRes.ok) detailParts.push('總控試算表 Case_Master');
+        const cleanupParts: string[] = [];
+        if (consolidateRes.movedSystemFiles.length > 0) {
+          cleanupParts.push(`收納 ${consolidateRes.movedSystemFiles.length} 份系統檔案`);
+        }
+        if (consolidateRes.movedCases.length > 0) {
+          cleanupParts.push(`搬移 ${consolidateRes.movedCases.length} 件案件`);
+        }
+        if (consolidateRes.deduplicatedCaseFolders.length > 0) {
+          cleanupParts.push(`合併重複資料夾 ${consolidateRes.deduplicatedCaseFolders.length} 組`);
+        }
+        if (consolidateRes.updatedCaseFolders.length > 0) {
+          cleanupParts.push(`更新 ${consolidateRes.updatedCaseFolders.length} 筆系統連結`);
+        }
+        if (consolidateRes.trashedEmptyFolders.length > 0) {
+          cleanupParts.push(`清理 ${consolidateRes.trashedEmptyFolders.length} 個空白重複資料夾`);
+        }
+        if (kanbanSyncRes.importedCount > 0) {
+          cleanupParts.push(`補回 ${kanbanSyncRes.importedCount} 件案件至 5 大階段看板`);
+        }
+        if (kanbanSyncRes.backfilledCount > 0) {
+          cleanupParts.push(`自動還原修正 ${kanbanSyncRes.backfilledCount} 件案件原承辦人`);
+        }
+        if (sheetCaseMasterRes.ok && sheetCaseMasterRes.addedFromSheetCount > 0) {
+          cleanupParts.push(`從 Sheet Case_Master 匯入 ${sheetCaseMasterRes.addedFromSheetCount} 件至 Firestore`);
+        } else if (sheetCaseMasterRes.ok && sheetCaseMasterRes.uploadedToFirestoreCount > 0) {
+          cleanupParts.push(`寫入 ${sheetCaseMasterRes.uploadedToFirestoreCount} 件至 Firestore Case_Master`);
+        }
+
+        const failNote =
+          setupRes.failedMembers.length > 0
+            ? `；另有 ${setupRes.failedMembers.length} 位帳號共用失敗：${setupRes.failedMembers.map((f) => f.email).join('、')}`
+            : '';
+        const skipMoveNote =
+          consolidateRes.skippedMoves && consolidateRes.skippedMoves.length > 0
+            ? `；有 ${consolidateRes.skippedMoves.length} 件非本人擁有之資料夾未移動`
+            : '';
+        const kanbanSyncWarn = kanbanSyncRes.syncError
+          ? `；看板資料上傳雲端異常：${kanbanSyncRes.syncError}`
+          : !sheetCaseMasterRes.ok && sheetCaseMasterRes.error
+            ? `；Case_Master 雙向同步異常：${sheetCaseMasterRes.error}`
+            : '';
+        const prefix = options?.isAutoStartup ? '啟動自動同步完成：' : '已完成共用權限同步與目錄整併：';
+        const syncDesc = detailParts.length > 0 ? `（含 ${detailParts.join('、')}）` : '';
+        const cleanupDesc =
+          cleanupParts.length > 0
+            ? `；目錄整理：${cleanupParts.join('、')}`
+            : '；各年度資料夾、Firestore Case_Master 與看板均已對齊最新結構';
+
+        showToast(
+          `${prefix}已同步共用「採購管理總目錄」寫入權限給 ${setupRes.sharedEmails.length} 位成員${syncDesc}${cleanupDesc}${failNote}${skipMoveNote}${kanbanSyncWarn}！`,
+          setupRes.failedMembers.length > 0 || kanbanSyncRes.syncError || !sheetCaseMasterRes.ok
+            ? 'info'
+            : 'success',
+          { url: setupRes.rootFolderUrl, label: '開啟共用總目錄' }
+        );
+      } catch (err: any) {
+        handleWorkspaceApiError('同步共用 Google Drive 並整理年度資料夾', err);
+      } finally {
+        autoDriveGovernanceInFlightRef.current = false;
+        setIsSyncingSharedDrive(false);
+        setIsConsolidatingDriveFolders(false);
+        setIsAutoDriveGovernanceRunning(false);
+      }
+    };
+
+    const runCombinedDriveSetupRef = useRef(runCombinedDriveSetupAndConsolidation);
+    runCombinedDriveSetupRef.current = runCombinedDriveSetupAndConsolidation;
+
+    // 系統啟動／管理員授權連線完成後，自動優先執行一次「一鍵啟用／同步共用 Drive 寫入權限 + 整理各年度資料夾」
+    useEffect(() => {
+      if (
+        !firebaseUser?.emailVerified ||
+        workspaceAccess.status !== 'authorized' ||
+        workspaceAccess.role !== 'admin' ||
+        !isCloudHydrated ||
+        !hasLoadedTeamMembers ||
+        !accessToken
+      ) {
+        return;
+      }
+      const sessionKey = `${firebaseUser.uid}::${accessToken}`;
+      if (autoDriveGovernanceDoneKeyRef.current === sessionKey) {
+        return;
+      }
+      autoDriveGovernanceDoneKeyRef.current = sessionKey;
+      void runCombinedDriveSetupRef.current(accessToken, { isAutoStartup: true });
+    }, [
+      firebaseUser?.uid,
+      firebaseUser?.emailVerified,
+      workspaceAccess.status,
+      workspaceAccess.role,
+      isCloudHydrated,
+      hasLoadedTeamMembers,
+      accessToken
+    ]);
+
+    // 承辦人員／一般團隊成員進入系統完成雲端連線後，立即從管理員 J Black 共用 Google Drive／總控表讀取最新進度再開放後續異動
+    useEffect(() => {
+      if (
+        !firebaseUser?.emailVerified ||
+        workspaceAccess.status !== 'authorized' ||
+        workspaceAccess.role === 'admin' ||
+        !isCloudHydrated ||
+        !accessToken
+      ) {
+        return;
+      }
+      const rootKey = sharedDriveConfig?.sharedDriveRootFolderId || 'auto-shared';
+      const sheetKey = createdSheetUrl || 'auto-sheet';
+      const pullKey = `${firebaseUser.uid}::${accessToken}::${rootKey}::${sheetKey}`;
+      if (nonAdminDrivePullKeyRef.current === pullKey || nonAdminDrivePullInFlightRef.current) {
+        return;
+      }
+      nonAdminDrivePullKeyRef.current = pullKey;
+      nonAdminDrivePullInFlightRef.current = true;
+      void pullFromJBlackSharedDriveAndSheetRef
+        .current(accessToken)
+        .then((pullRes) => {
+          if (pullRes.importedCount > 0 || pullRes.mergedBudgetsCount > 0) {
+            showToast(
+              `已從管理員共用總控庫（Drive / Sheet）同步載入最新進度（新增 ${pullRes.importedCount} 件採購案${pullRes.mergedBudgetsCount > 0 ? `、${pullRes.mergedBudgetsCount} 筆預算` : ''}）！`,
+              'success'
+            );
+          }
+        })
+        .catch((err) => {
+          if (isGoogleAuthExpiredError(err)) {
+            clearCachedAccessToken();
+            setAccessToken(null);
+            handleWorkspaceApiError('讀取管理員共用 Google Drive / 總控試算表', err);
+            return;
+          }
+          if (latestSnapshotRef.current.cases.length === 0) {
+            showToast(
+              '尚未從管理員共用 Google Drive（採購管理總目錄 / 116年度採購案）讀取到案件，請確認管理員已共享資料夾，或開啟「Workspace 中心」從個人 Drive 匯入案件。',
+              'info'
+            );
+          }
+        })
+        .finally(() => {
+          nonAdminDrivePullInFlightRef.current = false;
+        });
+    }, [
+      firebaseUser?.uid,
+      firebaseUser?.emailVerified,
+      workspaceAccess.status,
+      workspaceAccess.role,
+      isCloudHydrated,
+      accessToken,
+      sharedDriveConfig?.sharedDriveRootFolderId,
+      createdSheetUrl
+    ]);
+
     const handleSetupSharedTeamDrive = async (customFolderUrlOrId?: string) => {
       if (
         !ensurePermission(
@@ -1222,57 +2665,16 @@ export default function App() {
       }
       const activeToken = await requireToken();
       if (!activeToken) return;
-
-      const linkedSheetId =
-        extractSpreadsheetIdFromUrl(createdSheetUrl) ||
-        cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
-        undefined;
-
-      setIsSyncingSharedDrive(true);
-      try {
-        const parsedCustomRootId = parseDriveFolderIdInput(customFolderUrlOrId || '');
-        const { rootId: existingRootId } = await resolveEffectiveSharedDriveRootId();
-        const targetRootId = parsedCustomRootId || existingRootId;
-        const res = await setupSharedTeamDriveRoot(
-          activeToken,
-          teamMembers,
-          targetRootId,
-          { spreadsheetId: linkedSheetId }
-        );
-        const ownerEmail = normalizeEmail(
-          user?.email || firebaseUser?.email || BOOTSTRAP_ADMIN_EMAIL
-        );
-        const nextConfig: TeamWorkspaceDriveConfig = {
-          sharedDriveRootFolderId: res.rootFolderId,
-          sharedDriveRootFolderUrl: res.rootFolderUrl,
-          sharedDriveOwnerEmail: ownerEmail
-        };
-        await saveSharedTeamDriveMeta(nextConfig);
-        setSharedDriveConfig(nextConfig);
-
-        const detailParts: string[] = [];
-        if (res.yearFoldersSynced > 0) detailParts.push(`${res.yearFoldersSynced} 個年度資料夾`);
-        if (res.caseFoldersSynced > 0) detailParts.push(`${res.caseFoldersSynced} 個既有案件目錄`);
-        if (res.sheetSynced) detailParts.push('總控 Google Sheet');
-        const detailText = detailParts.length > 0 ? `（含 ${detailParts.join('、')}）` : '';
-
-        const failNote =
-          res.failedMembers.length > 0
-            ? `；另有 ${res.failedMembers.length} 位帳號共用失敗：${res.failedMembers.map((f) => `${f.email}`).join('、')}`
-            : '';
-        showToast(
-          `已同步共用 Google Drive「採購管理總目錄」寫入權限${detailText}，共更新 ${res.sharedEmails.length} 位成員權限，全隊建檔將集中至 ${ownerEmail} 硬碟${failNote}！`,
-          res.failedMembers.length > 0 ? 'info' : 'success',
-          { url: res.rootFolderUrl, label: '開啟共用總目錄' }
-        );
-      } catch (err: any) {
-        handleWorkspaceApiError('設定團隊共用 Google Drive', err);
-      } finally {
-        setIsSyncingSharedDrive(false);
+      if (firebaseUser?.uid) {
+        autoDriveGovernanceDoneKeyRef.current = `${firebaseUser.uid}::${activeToken}`;
       }
+      await runCombinedDriveSetupAndConsolidation(activeToken, {
+        isAutoStartup: false,
+        customFolderUrlOrId
+      });
     };
 
-    // 0-C. 管理員一鍵整理／整併各年度 Google Drive 資料夾（將散落上一層或重複 2026年度資料夾內案件，依民國會計年度集中至同一層並安全清理空副本）
+    // 0-C. 管理員一鍵整理／整併各年度 Google Drive 資料夾（將散落上一層或重複年度資料夾內案件，依民國會計年度集中至同一層並安全清理空副本）
     const handleConsolidateDriveFolders = async () => {
       if (
         !ensurePermission(
@@ -1289,11 +2691,11 @@ export default function App() {
         isOpen: true,
         title: '整理／整併 Google Drive 各年度採購案與系統資料庫資料夾',
         description:
-          `將掃描「我的雲端硬碟」根目錄及團隊共用「📁 採購管理總目錄」下所有系統產製總控 Sheet、雲端同步檔與散落／重複年度資料夾，依「${SYSTEM_DATABASE_FOLDER_NAME}」與民國會計年度分層整併並同步全隊寫入權限。`,
+          `將掃描「我的雲端硬碟」根目錄及團隊共用「📁 採購管理總目錄」下所有系統產製總控 Sheet、雲端同步檔與散落／重複年度資料夾，依「${SYSTEM_DATABASE_FOLDER_NAME}」與民國會計年度分層整併並同步全隊寫入權限與 5 大階段看板。`,
         details: [
           `自動建立「📁 採購管理總目錄 / ${SYSTEM_DATABASE_FOLDER_NAME}」，將根目錄或總目錄散落的「消防局電信股_* 總控庫」Sheet 與「採購與預算系統雲端同步檔.json」統一歸位收納`,
-          '依案號／會計年度自動對齊至標準「📁 {年度}年度採購案」資料夾並無痛搬移上一層或重複資料夾內案件（保留 01~05 內部檔案）',
-          '僅在確認舊副本或重複「2026年度採購案」資料夾已完全搬空後，才安全移至垃圾桶'
+          '依案號／會計年度自動對齊並固定唯一「📁 {年度}年度採購案」資料夾（所有成員將共用同一年度資料夾，不再重複建立）',
+          '整理後將自動把 Drive 中遺漏於 5 大階段看板的採購案補回看板，並安全移出已搬空之重複資料夾'
         ],
         confirmLabel: '開始整理／整併資料夾',
         onConfirm: async () => {
@@ -1308,13 +2710,47 @@ export default function App() {
             const res = await consolidateDriveYearFolders(
               activeToken,
               rootId,
-              cases,
-              buildTeamDrivePermissionOptions(undefined, config?.sharedDriveOwnerEmail, false)
+              latestSnapshotRef.current.cases,
+              buildTeamDrivePermissionOptions(
+                undefined,
+                config?.sharedDriveOwnerEmail,
+                false,
+                config?.sharedYearFolderIds
+              )
             );
             if (res.updatedCaseFolders.length > 0) {
               bulkUpdateCaseFolders(res.updatedCaseFolders);
             }
-            await autoBindAdminSharedRootIfNeeded(res.rootFolderId, activeToken);
+            if (config?.sharedDriveRootFolderId) {
+              const mergedYearMap = {
+                ...(config.sharedYearFolderIds || {}),
+                ...(res.canonicalYearFolderIds || {})
+              };
+              const nextConfig: TeamWorkspaceDriveConfig = {
+                sharedDriveRootFolderId: config.sharedDriveRootFolderId,
+                sharedDriveRootFolderUrl:
+                  config.sharedDriveRootFolderUrl ||
+                  `https://drive.google.com/drive/folders/${config.sharedDriveRootFolderId}`,
+                sharedDriveOwnerEmail:
+                  config.sharedDriveOwnerEmail || BOOTSTRAP_ADMIN_EMAIL,
+                sharedYearFolderIds: mergedYearMap
+              };
+              await saveSharedTeamDriveMeta(nextConfig);
+              setSharedDriveConfig(nextConfig);
+            } else {
+              await autoBindAdminSharedRootIfNeeded(
+                res.rootFolderId,
+                activeToken,
+                undefined,
+                res.canonicalYearFolderIds
+              );
+            }
+
+            const kanbanSyncRes = await syncConsolidatedDriveCasesToKanban(
+              activeToken,
+              res.rootFolderId,
+              res.updatedCaseFolders
+            );
 
             const yearNames = res.canonicalYearFolders.map((y) => y.folderName).join('、') || '無年度子夾';
             const rootUrl = `https://drive.google.com/drive/folders/${res.rootFolderId}`;
@@ -1322,9 +2758,17 @@ export default function App() {
               res.deduplicatedCaseFolders.length > 0
                 ? `合併重複案件資料夾 ${res.deduplicatedCaseFolders.length} 組、`
                 : '';
+            const importedNote =
+              kanbanSyncRes.importedCount > 0
+                ? `、補回 ${kanbanSyncRes.importedCount} 件案件至 5 大階段看板`
+                : '';
+            const backfillNote =
+              kanbanSyncRes.backfilledCount > 0
+                ? `、修正 ${kanbanSyncRes.backfilledCount} 件原承辦人`
+                : '';
             showToast(
-              `Drive 目錄整併完成！已建立「${res.systemDatabaseFolder.folderName}」並收納 ${res.movedSystemFiles.length} 份總控表／同步檔，對齊年度：${yearNames}（${dedupNote}搬移案件 ${res.movedCases.length} 件、更新 ${res.updatedCaseFolders.length} 筆系統連結、清理 ${res.trashedEmptyFolders.length} 個空白重複資料夾）。`,
-              'success',
+              `Drive 目錄整併完成！已建立「${res.systemDatabaseFolder.folderName}」並收納 ${res.movedSystemFiles.length} 份總控表／同步檔，對齊年度：${yearNames}（${dedupNote}搬移案件 ${res.movedCases.length} 件、更新 ${res.updatedCaseFolders.length} 筆系統連結、清理 ${res.trashedEmptyFolders.length} 個空白重複資料夾${importedNote}${backfillNote}）。`,
+              kanbanSyncRes.syncError ? 'info' : 'success',
               { url: rootUrl, label: '檢視總目錄結構' }
             );
           } catch (err: any) {
@@ -1336,6 +2780,226 @@ export default function App() {
           }
         }
       });
+    };
+
+    // 0-D. 承辦人員／同仁一鍵整理個人「我的雲端硬碟」散落資料夾，收攏至單一「📁 個人採購備份總目錄 / 📁 2026年度採購案」並鏡像備份
+    const handleConsolidateAndMirrorPersonalDrive = async () => {
+      const token = await requireToken();
+      if (!token) return;
+
+      setConfirmConfig({
+        isOpen: true,
+        title: '整理並鏡像備份您的個人 Google Drive (2026年度)',
+        description:
+          '將僅整理您「我的雲端硬碟」中本人擁有的散落資料夾，獨立收攏進「📁 個人採購備份總目錄 / 📁 2026年度採購案」，與團隊共用「📁 採購管理總目錄 / 📁 116年度採購案」明確區隔（絕不異動管理員共用資料夾）。',
+        details: [
+          '自動將個人硬碟中舊版「採購管理總目錄」與散落的「116年度採購案」「2026年度採購案」收攏進「我的雲端硬碟 / 📁 個人採購備份總目錄 / 📁 2026年度採購案」',
+          '自動合併本人重複的同案號案件資料夾（保留原有檔案並移出空重複資料夾）',
+          '依目前 5 大階段看板最新採購案件（共 ' +
+            latestSnapshotRef.current.cases.length +
+            ' 件），同步於個人備份目錄建立 01～05 階段子目錄'
+        ],
+        confirmLabel: '開始整理並備份個人目錄',
+        onConfirm: async () => {
+          const activeToken = await requireToken();
+          if (!activeToken) return;
+          setConfirmConfig((prev) => ({ ...prev, isOpen: false }));
+          setIsMirroringPersonalDrive(true);
+          setIsProcessing(true);
+          setStatusMessage('正在整理您的個人 Google Drive 至「個人採購備份總目錄 / 2026年度採購案」...');
+          try {
+            const { rootId } = await resolveEffectiveSharedDriveRootId();
+            const res = await consolidatePersonalDriveRootFolders(
+              activeToken,
+              latestSnapshotRef.current.cases,
+              rootId
+            );
+            showToast(
+              `個人雲端硬碟整理與備份完成！已收攏 ${res.movedYearFoldersCount} 個散落年度夾、搬移 ${res.movedCaseFoldersCount} 筆資料夾、合併 ${res.mergedDuplicateCasesCount} 組重複案件、清理 ${res.trashedEmptyFoldersCount} 個空資料夾，並鏡像 ${res.mirroredCasesCount} 件最新採購案至「個人採購備份總目錄 / 2026年度採購案」。`,
+              'success',
+              { url: res.personalRootFolderUrl, label: '開啟個人備份總目錄' }
+            );
+          } catch (err: any) {
+            handleWorkspaceApiError('整理並同步個人 Google Drive 目錄', err);
+          } finally {
+            setIsMirroringPersonalDrive(false);
+            setIsProcessing(false);
+            setStatusMessage('');
+          }
+        }
+      });
+    };
+
+    // 0-E. 掃描個人 Google Drive 尚未進入團隊看板之案件資料夾，一鍵匯入團隊工作區並建立共用目錄
+    const handleImportPersonalDriveCasesToTeam = async () => {
+      if (
+        !ensurePermission(
+          workspaceAccess.permissions.canCreateCase,
+          '您目前的權限角色無法將個人 Drive 案件匯入團隊工作區。'
+        )
+      ) {
+        return;
+      }
+      const token = await requireToken();
+      if (!token) return;
+
+      setIsImportingPersonalDrive(true);
+      setIsProcessing(true);
+      setStatusMessage('正在掃描您個人 Google Drive 中的採購案件資料夾...');
+      try {
+        const { rootId } = await resolveEffectiveSharedDriveRootId();
+        const currentUid = firebaseUser?.uid || user?.uid;
+        const currentEmail = normalizeEmail(firebaseUser?.email || user?.email) || undefined;
+        const currentName =
+          firebaseUser?.displayName ||
+          user?.displayName ||
+          (currentEmail ? currentEmail.split('@')[0] : undefined);
+
+        const scanRes = await recoverPersonalDriveCases(
+          token,
+          latestSnapshotRef.current.cases,
+          rootId,
+          { uid: currentUid, email: currentEmail, name: currentName }
+        );
+
+        if (scanRes.recoveredCases.length === 0) {
+          showToast(
+            `已掃描 ${scanRes.scannedFoldersCount} 個個人 Drive 資料夾，目前沒有尚未匯入團隊工作區的個人案件。`,
+            'info'
+          );
+          return;
+        }
+
+        const previewNames = scanRes.recoveredCases
+          .slice(0, 6)
+          .map((c) => `• ${c.caseNumber} ${c.caseName}`);
+        if (scanRes.recoveredCases.length > 6) {
+          previewNames.push(`…另有 ${scanRes.recoveredCases.length - 6} 件`);
+        }
+
+        setConfirmConfig({
+          isOpen: true,
+          title: `確認從個人 Drive 匯入 ${scanRes.recoveredCases.length} 件採購案至團隊工作區`,
+          description:
+            '將把您個人「我的雲端硬碟」中尚未同步到團隊的採購案匯入至團隊看板與 Firestore，並自動於管理員共用「📁 採購管理總目錄 / 📁 116年度採購案」建立對應協作資料夾：',
+          details: previewNames,
+          confirmLabel: `確認匯入 ${scanRes.recoveredCases.length} 件至團隊`,
+          onConfirm: async () => {
+            const activeToken = await requireToken();
+            if (!activeToken) return;
+            setConfirmConfig((prev) => ({ ...prev, isOpen: false }));
+            setIsImportingPersonalDrive(true);
+            setIsProcessing(true);
+            setStatusMessage(`正在將 ${scanRes.recoveredCases.length} 件個人案件匯入團隊工作區...`);
+            try {
+              const driveTarget = await ensureTeamDriveTargetReady(
+                '將個人 Drive 案件匯入團隊共用目錄',
+                { allowSharedYearDiscovery: true }
+              );
+              if (!driveTarget.ok) {
+                return;
+              }
+              const importedList: ProcurementCase[] = [];
+              for (const rc of scanRes.recoveredCases) {
+                const yearLabel = resolveCaseYearFolderLabel(rc.fiscalYear, rc.caseNumber);
+                const tree = await createProcurementDriveFolderTree(
+                  rc.caseNumber,
+                  rc.caseName,
+                  activeToken,
+                  yearLabel,
+                  driveTarget.sharedRootId,
+                  buildTeamDrivePermissionOptions(
+                    rc,
+                    driveTarget.ownerEmail,
+                    driveTarget.requireSharedTeamRoot,
+                    driveTarget.sharedYearFolderIds
+                  )
+                );
+                await autoBindAdminSharedRootIfNeeded(tree.rootFolderId, activeToken, undefined, {
+                  [yearLabel]: tree.yearFolderId
+                });
+                await recordCanonicalYearFolderIfNeeded(yearLabel, tree.yearFolderId);
+                importedList.push({
+                  ...rc,
+                  driveRootFolderId: tree.caseFolderId,
+                  driveRootFolderUrl: tree.caseFolderUrl
+                });
+              }
+
+              const importedIds = importedList.map((c) => c.id);
+              const merged = replaceAllCases([...latestSnapshotRef.current.cases, ...importedList], {
+                markDirty: false,
+                dirtyIds: importedIds,
+                preserveUpdatedAt: false
+              });
+              if (importedList[0]) {
+                setSelectedCaseId(importedList[0].id);
+              }
+
+              // 嚴格遵守共用優先順序：1. Firestore 團隊庫 -> 2. 共用總控 Google Sheet（Case_Master）-> 3. 最後才鏡像到個人 Drive
+              let cloudSyncOk = true;
+              let cloudSyncNote = '';
+              if (syncSessionRef.current && syncModeRef.current === 'auto_bidirectional') {
+                const syncRes = await syncSessionRef.current.forceSyncNow({
+                  cases: merged,
+                  budgets: latestSnapshotRef.current.budgets,
+                  caseHistory: latestSnapshotRef.current.caseHistory,
+                  sheetUrl: latestSnapshotRef.current.sheetUrl,
+                  lastDriveSyncAt: latestSnapshotRef.current.lastDriveSyncAt
+                });
+                if (syncRes.error) {
+                  cloudSyncOk = false;
+                  cloudSyncNote = `（寫入 Firestore 失敗：${syncRes.error}）`;
+                } else {
+                  hasPendingOutgoingSyncRef.current = false;
+                }
+              } else if (syncModeRef.current === 'manual_commit') {
+                cloudSyncNote = '；請點擊上方「變更存儲」立即寫入團隊雲端';
+              }
+
+              let sheetSyncOk = true;
+              if (cloudSyncOk) {
+                const boundSheetId = await resolveBoundSpreadsheetId(activeToken);
+                if (boundSheetId) {
+                  const sheetRes = await syncBoundGoogleSheetInPlace(activeToken, boundSheetId);
+                  if (!sheetRes.ok) {
+                    sheetSyncOk = false;
+                    cloudSyncNote += `（寫入總控 Google Sheet 失敗：${sheetRes.error || '權限不足'}）`;
+                  }
+                }
+              }
+
+              if (cloudSyncOk && sheetSyncOk) {
+                await syncCasesToPersonalDriveMirror(activeToken, importedList, undefined, undefined, {
+                  onlyIfPersonalRootExists: false,
+                  excludeRootId: driveTarget.sharedRootId
+                }).catch((mirrorErr) => {
+                  console.warn('個人 Drive 備份鏡像略過:', mirrorErr);
+                });
+              }
+
+              showToast(
+                cloudSyncOk && sheetSyncOk
+                  ? `已先寫入共用團隊資料夾、Firestore 與總控表，並完成個人備份鏡像（共 ${importedList.length} 件）${cloudSyncNote}！`
+                  : `匯入至團隊共用資料夾完成，但雲端同步未完成，已暫緩個人備份鏡像${cloudSyncNote}`,
+                cloudSyncOk && sheetSyncOk ? 'success' : 'error'
+              );
+            } catch (confirmErr: any) {
+              handleWorkspaceApiError('匯入個人 Google Drive 案件至團隊', confirmErr);
+            } finally {
+              setIsImportingPersonalDrive(false);
+              setIsProcessing(false);
+              setStatusMessage('');
+            }
+          }
+        });
+      } catch (err: any) {
+        handleWorkspaceApiError('掃描個人 Google Drive 採購案件', err);
+      } finally {
+        setIsImportingPersonalDrive(false);
+        setIsProcessing(false);
+        setStatusMessage('');
+      }
     };
 
     /** 針對單一成員立即補發／同步管理員共用 Drive 與年度子資料夾寫入權限 */
@@ -1351,13 +3015,15 @@ export default function App() {
       const activeToken = await requireToken();
       if (!activeToken) return;
 
+      const { rootId } = await resolveEffectiveSharedDriveRootId();
       const linkedSheetId =
         extractSpreadsheetIdFromUrl(createdSheetUrl) ||
         cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
+        (await findSharedProcurementSpreadsheet(activeToken, rootId).catch(() => null))
+          ?.spreadsheetId ||
         undefined;
 
       try {
-        const { rootId } = await resolveEffectiveSharedDriveRootId();
         if (!rootId) {
           const setupRes = await setupSharedTeamDriveRoot(
             activeToken,
@@ -1371,7 +3037,8 @@ export default function App() {
           const nextConfig: TeamWorkspaceDriveConfig = {
             sharedDriveRootFolderId: setupRes.rootFolderId,
             sharedDriveRootFolderUrl: setupRes.rootFolderUrl,
-            sharedDriveOwnerEmail: ownerEmail
+            sharedDriveOwnerEmail: ownerEmail,
+            sharedYearFolderIds: setupRes.canonicalYearFolderIds
           };
           await saveSharedTeamDriveMeta(nextConfig);
           setSharedDriveConfig(nextConfig);
@@ -1433,6 +3100,7 @@ export default function App() {
       return;
     }
     updateNode(caseId, nodeCode, patch);
+    scheduleGoogleSheetSync();
     showToast(`節點 ${nodeCode} 更新完成`, 'info');
   };
 
@@ -1452,7 +3120,12 @@ export default function App() {
     setVerifyingNodeCode(node.code);
     try {
       const { rootId } = await resolveEffectiveSharedDriveRootId();
-      const res = await verifySingleNodeInDrive(caseItem, node, token, rootId);
+      const isTeamNonAdmin =
+        workspaceAccessRef.current.status === 'authorized' &&
+        workspaceAccessRef.current.role !== 'admin';
+      const res = await verifySingleNodeInDrive(caseItem, node, token, rootId, {
+        requireSharedTeamRoot: isTeamNonAdmin
+      });
 
       if (!res.caseFolderFound) {
         showToast(
@@ -1493,6 +3166,7 @@ export default function App() {
         driveUrl: res.matchedFile.webViewLink,
         driveVerifiedAt: new Date().toISOString()
       });
+      scheduleGoogleSheetSync();
 
       showToast(
         `✅ 已於「${res.subfolderName}」核對檔案「${res.matchedFile.name}」，節點 ${node.code} 已認定為完成！`,
@@ -1522,7 +3196,12 @@ export default function App() {
     setIsDriveVerifying(true);
     try {
       const { rootId } = await resolveEffectiveSharedDriveRootId();
-      const res = await verifyCaseNodesWithDrive(caseItem, token, rootId);
+      const isTeamNonAdmin =
+        workspaceAccessRef.current.status === 'authorized' &&
+        workspaceAccessRef.current.role !== 'admin';
+      const res = await verifyCaseNodesWithDrive(caseItem, token, rootId, {
+        requireSharedTeamRoot: isTeamNonAdmin
+      });
       if (!res.caseFolderFound) {
         showToast(
           `雲端硬碟「📁 採購管理總目錄」尚未找到「${caseItem.caseNumber}」資料夾，請先點擊建立 Drive 標準目錄。`,
@@ -1558,6 +3237,7 @@ export default function App() {
       });
 
       applyCaseNodesBatch(caseItem.id, updatedNodes, res.caseFolderId, res.caseFolderUrl);
+      scheduleGoogleSheetSync();
 
       showToast(
         `已完成 Google Drive 資料夾檔案核對：共有 ${res.verifiedCount} 個節點備齊檔案（已完成），${res.missingCount} 個節點尚缺對應檔案。`,
@@ -1611,6 +3291,9 @@ export default function App() {
       }> = [];
 
       const { rootId: effectiveRootId } = await resolveEffectiveSharedDriveRootId();
+      const isTeamNonAdmin =
+        workspaceAccessRef.current.status === 'authorized' &&
+        workspaceAccessRef.current.role !== 'admin';
 
       // 以每批 3 件並行檢核，兼顧速度與 Google Drive API 速率限制
       const batchSize = 3;
@@ -1623,7 +3306,9 @@ export default function App() {
         const chunkResults = await Promise.all(
           chunk.map(async (caseItem) => {
             try {
-              const res = await verifyCaseNodesWithDrive(caseItem, token, effectiveRootId);
+              const res = await verifyCaseNodesWithDrive(caseItem, token, effectiveRootId, {
+                requireSharedTeamRoot: isTeamNonAdmin
+              });
               return { caseItem, res, error: null as Error | null };
             } catch (err: any) {
               return { caseItem, res: null, error: err as Error };
@@ -1679,6 +3364,7 @@ export default function App() {
 
       if (bulkUpdates.length > 0) {
         applyBulkCaseNodesBatch(bulkUpdates);
+        scheduleGoogleSheetSync();
       }
 
       if (checkedCasesCount === 0 && failedCases === 0) {
@@ -1756,6 +3442,7 @@ export default function App() {
     if (!targetStageDef) return;
 
     setStageTransition(prev => ({ ...prev, isOpen: false }));
+    scheduleGoogleSheetSync();
     const actionLabel = stageTransition.direction === 'backward' ? '已退回至' : '已推進至';
     const offlineSyncHint = !firebaseUser ? '（尚未登入 Google，目前僅暫存本機）' : '';
     showToast(
@@ -1787,55 +3474,161 @@ export default function App() {
     ) {
       return;
     }
-    saveCase(newOrUpdatedCase);
-    setSelectedCaseId(newOrUpdatedCase.id);
+    const linkedBudget = newOrUpdatedCase.budgetItemId
+      ? budgets.find((b) => b.id === newOrUpdatedCase.budgetItemId)
+      : undefined;
+    const enrichedCase: ProcurementCase = {
+      ...newOrUpdatedCase,
+      parentCaseId:
+        newOrUpdatedCase.parentCaseId === newOrUpdatedCase.id
+          ? undefined
+          : newOrUpdatedCase.parentCaseId,
+      budgetCode: linkedBudget?.budgetCode || (newOrUpdatedCase.budgetItemId ? newOrUpdatedCase.budgetCode : undefined)
+    };
+    saveCase(enrichedCase);
+    const billingStats = computeCaseReimbursementStats(enrichedCase);
+    const now = new Date();
+    const rocDateTime = `${formatDate(now)} ${now.toTimeString().slice(0, 8)}`;
+    appendCaseHistory({
+      id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: now.toISOString(),
+      rocDateTime,
+      action: isExisting ? 'updated' : 'created',
+      fiscalYear: enrichedCase.fiscalYear || 116,
+      budgetCode: linkedBudget?.budgetCode || enrichedCase.budgetCode || '未綁定',
+      caseNumber: enrichedCase.caseNumber,
+      caseName: enrichedCase.caseName,
+      category: enrichedCase.category,
+      budgetAmount: enrichedCase.budgetAmount,
+      awardAmount: enrichedCase.awardAmount,
+      reimbursedAmount: billingStats.totalReimbursed,
+      lastStageName: enrichedCase.currentStageName,
+      contractorName: enrichedCase.contractorName,
+      driveCleanupStatus: enrichedCase.driveRootFolderId ? '已關聯雲端目錄' : '尚未建立 Drive 目錄',
+      operatorEmail: firebaseUser?.email || user?.email || undefined,
+      note: isExisting
+        ? `更新採購案主檔（預算 NT$ ${enrichedCase.budgetAmount.toLocaleString()} / 承辦：${enrichedCase.assignedToName || enrichedCase.assignedToEmail || '未指派'}）`
+        : `新增採購標案（預算 NT$ ${enrichedCase.budgetAmount.toLocaleString()} / 承辦：${enrichedCase.assignedToName || enrichedCase.assignedToEmail || '未指派'}）`
+    });
+    setSelectedCaseId(enrichedCase.id);
 
-    if (!isExisting && options?.autoCreateDriveFolder && !newOrUpdatedCase.driveRootFolderId) {
+    const activeTokenNow = getCachedAccessToken() || accessTokenRef.current;
+    const shouldEnsureSharedDrive = Boolean(
+      (!isExisting && options?.autoCreateDriveFolder && !enrichedCase.driveRootFolderId) ||
+        (activeTokenNow &&
+          firebaseUser &&
+          (enrichedCase.driveRootFolderId || options?.autoCreateDriveFolder || sharedDriveRootId))
+    );
+
+    if (shouldEnsureSharedDrive) {
       const lockKey = `case-tree::${newOrUpdatedCase.id}`;
       if (driveCreationInFlightRef.current.has(lockKey)) {
         return;
       }
       driveCreationInFlightRef.current.add(lockKey);
       try {
-        const driveTarget = await ensureTeamDriveTargetReady('建立共用 Google Drive 採購目錄');
+        const driveTarget = await ensureTeamDriveTargetReady(
+          isExisting ? '同步共用 Google Drive 採購目錄' : '建立共用 Google Drive 採購目錄',
+          { allowSharedYearDiscovery: true }
+        );
         if (!driveTarget.ok) {
+          scheduleGoogleSheetSync();
           return;
         }
-        const token = await requireToken();
+        const token =
+          activeTokenNow || (!isExisting && options?.autoCreateDriveFolder ? await requireToken() : null);
         if (!token) {
+          scheduleGoogleSheetSync();
           showToast(
-            `採購標案「${newOrUpdatedCase.caseName}」已儲存！如需同步建立共用 Drive 資料夾，請授權 Google 後於看板點擊「建立雲端目錄」。`,
+            `採購標案「${newOrUpdatedCase.caseName}」已儲存！如需同步寫入共用 Drive 資料夾，請授權 Google 後再試。`,
             'info'
           );
           return;
         }
-        setIsProcessing(true);
-        setStatusMessage(`正在於共用 Google Drive 建立「${newOrUpdatedCase.caseNumber}」標準採購目錄...`);
+        if (!isExisting && options?.autoCreateDriveFolder) {
+          setIsProcessing(true);
+          setStatusMessage(`正在於共用 Google Drive 建立「${newOrUpdatedCase.caseNumber}」標準採購目錄...`);
+        }
+
+        // 步驟 1：先確認並同步團隊共用「📁 採購管理總目錄 / 📁 116年度採購案」資料夾（若唯讀或失敗，直接拋出錯誤並中止個人鏡像）
         const yearLabel = resolveCaseYearFolderLabel(
-          newOrUpdatedCase.fiscalYear,
-          newOrUpdatedCase.caseNumber
+          enrichedCase.fiscalYear,
+          enrichedCase.caseNumber
         );
         const res = await createProcurementDriveFolderTree(
-          newOrUpdatedCase.caseNumber,
-          newOrUpdatedCase.caseName,
+          enrichedCase.caseNumber,
+          enrichedCase.caseName,
           token,
           yearLabel,
           driveTarget.sharedRootId,
           buildTeamDrivePermissionOptions(
-            newOrUpdatedCase,
+            enrichedCase,
             driveTarget.ownerEmail,
-            driveTarget.requireSharedTeamRoot
+            driveTarget.requireSharedTeamRoot,
+            driveTarget.sharedYearFolderIds
           )
         );
-        attachDriveFolderToCase(newOrUpdatedCase.id, res.caseFolderId, res.caseFolderUrl);
-        await autoBindAdminSharedRootIfNeeded(res.rootFolderId, token);
+        const finalSharedCase: ProcurementCase = {
+          ...enrichedCase,
+          driveRootFolderId: res.caseFolderId,
+          driveRootFolderUrl: res.caseFolderUrl
+        };
+        if (
+          enrichedCase.driveRootFolderId !== res.caseFolderId ||
+          enrichedCase.driveRootFolderUrl !== res.caseFolderUrl
+        ) {
+          attachDriveFolderToCase(enrichedCase.id, res.caseFolderId, res.caseFolderUrl);
+        }
+        await autoBindAdminSharedRootIfNeeded(res.rootFolderId, token, undefined, {
+          [yearLabel]: res.yearFolderId
+        });
+        await recordCanonicalYearFolderIfNeeded(yearLabel, res.yearFolderId);
+
+        // 步驟 2：即時同步寫入團隊共用總控 Google Sheet（Case_Master）
+        if (sheetSyncTimerRef.current) {
+          clearTimeout(sheetSyncTimerRef.current);
+          sheetSyncTimerRef.current = null;
+        }
+        const boundSheetId = await resolveBoundSpreadsheetId(token);
+        if (boundSheetId) {
+          const sheetRes = await syncBoundGoogleSheetInPlace(token, boundSheetId);
+          if (!sheetRes.ok) {
+            const sheetErr = sheetRes.error || '寫入總控試算表權限不足';
+            if (sheetErr.includes('GOOGLE_AUTH_EXPIRED') || sheetErr.includes('GOOGLE_SCOPE_MISSING')) {
+              handleWorkspaceApiError('同步共用總控 Google Sheet（Case_Master）', new Error(sheetErr));
+            } else {
+              showToast(
+                `已寫入共用 Drive 資料夾，但總控 Google Sheet（Case_Master）同步失敗：${sheetErr}。為避免個人與共用不一致，已暫緩個人備份鏡像。`,
+                'error'
+              );
+            }
+            return;
+          }
+        }
+
+        // 步驟 3：僅當共用 Drive 與總控 Sheet 皆成功寫入後，才鏡像備份到個人 Drive「📁 個人採購備份總目錄 / 📁 2026年度採購案」
+        if (firebaseUser) {
+          await syncCasesToPersonalDriveMirror(token, [finalSharedCase], undefined, undefined, {
+            onlyIfPersonalRootExists: false,
+            excludeRootId: driveTarget.sharedRootId
+          }).catch((mirrorErr) => {
+            console.warn('個人 Drive 備份鏡像寫入略過:', mirrorErr);
+          });
+        }
+
+        const offlineSyncHint = !firebaseUser ? '（尚未登入 Google，目前僅暫存本機）' : '';
         showToast(
-          `已建立「${newOrUpdatedCase.caseName}」並同步完成共用 Google Drive 標準採購資料夾！`,
+          !isExisting && options?.autoCreateDriveFolder
+            ? `已建立「${enrichedCase.caseName}」並完成共用 Google Drive、總控表與個人備份同步${offlineSyncHint}！`
+            : `採購標案「${enrichedCase.caseName}」已儲存，並同步共用 Drive、總控表與個人備份${offlineSyncHint}！`,
           'success',
-          { url: res.caseFolderUrl, label: '開啟 Drive 資料夾' }
+          { url: res.caseFolderUrl, label: '開啟共用 Drive 資料夾' }
         );
       } catch (err: any) {
-        handleWorkspaceApiError('儲存案件並建立共用 Drive 資料夾', err);
+        handleWorkspaceApiError(
+          isExisting ? '同步寫入共用 Drive 資料夾' : '儲存案件並建立共用 Drive 資料夾',
+          err
+        );
       } finally {
         driveCreationInFlightRef.current.delete(lockKey);
         setIsProcessing(false);
@@ -1844,8 +3637,40 @@ export default function App() {
       return;
     }
 
+    scheduleGoogleSheetSync();
     const offlineSyncHint = !firebaseUser ? '（尚未登入 Google，目前僅暫存本機）' : '';
-    showToast(`採購標案「${newOrUpdatedCase.caseName}」已儲存並連動預算額度${offlineSyncHint}！`, 'success');
+    const assigneeHint =
+      newOrUpdatedCase.assignedToName || newOrUpdatedCase.assignedToEmail
+        ? `（承辦：${newOrUpdatedCase.assignedToName || newOrUpdatedCase.assignedToEmail}）`
+        : '';
+    showToast(
+      `採購標案「${newOrUpdatedCase.caseName}」已儲存並連動預算額度${assigneeHint}${offlineSyncHint}！`,
+      'success'
+    );
+  };
+
+  // 3-B. 於案件詳情彈窗即時改派承辦人員並寫入雲端
+  const handleUpdateCaseAssignee = (
+    caseId: string,
+    assignedToEmail?: string,
+    assignedToName?: string
+  ) => {
+    if (
+      !ensurePermission(
+        canUserAssignHandler(workspaceAccess),
+        '僅系統管理員（股長）或具全股編輯權限同仁可改派承辦人員。'
+      )
+    ) {
+      return;
+    }
+    updateCaseAssignee(caseId, assignedToEmail, assignedToName);
+    scheduleGoogleSheetSync();
+    const normalizedEmail = normalizeEmail(assignedToEmail);
+    const label = normalizedEmail
+      ? `${assignedToName?.trim() || normalizedEmail.split('@')[0]}（${normalizedEmail}）`
+      : '未指派（由原建案人承辦）';
+    const offlineHint = !firebaseUser ? '（尚未登入 Google，目前僅暫存本機）' : '並已排入雲端同步';
+    showToast(`已更新本案承辦人員為「${label}」${offlineHint}！`, 'success');
   };
 
   // 4. 更新採購案之履約付款週期與分期核銷明細（即時同步預算使用率）
@@ -1863,6 +3688,7 @@ export default function App() {
       return;
     }
     updateCaseBilling(caseId, patch);
+    scheduleGoogleSheetSync();
     showToast('履約分期計價已更新，並即時同步預算實支使用率', 'info');
   };
 
@@ -1882,6 +3708,7 @@ export default function App() {
       return;
     }
     updateSingleInstallment(caseId, installmentId, patch);
+    scheduleGoogleSheetSync();
     showToast('已完成本期核銷撥付並更新年度預算執行率！', 'success');
   };
 
@@ -1897,6 +3724,7 @@ export default function App() {
       return;
     }
     updateCaseFollowOn(caseId, info);
+    scheduleGoogleSheetSync();
     showToast('已更新驗收後後續擴充設定與擴充期程！', 'success');
   };
 
@@ -1998,6 +3826,9 @@ export default function App() {
           if (token) {
             try {
               const { rootId: effectiveRootId } = await resolveEffectiveSharedDriveRootId();
+              const isTeamNonAdmin =
+                workspaceAccessRef.current.status === 'authorized' &&
+                workspaceAccessRef.current.role !== 'admin';
               const driveRes = await trashProcurementCaseFolder(
                 {
                   caseNumber: targetCase.caseNumber,
@@ -2005,7 +3836,8 @@ export default function App() {
                   driveRootFolderId: targetCase.driveRootFolderId
                 },
                 token,
-                effectiveRootId
+                effectiveRootId,
+                { requireSharedTeamRoot: isTeamNonAdmin }
               );
               if (driveRes.deleted) {
                 driveDeleted = true;
@@ -2053,9 +3885,10 @@ export default function App() {
             }
           }
 
-          // 4. 保留本機刪除歷程並移除本機案件主檔
+          // 4. 保留本機刪除歷程並移除本機案件主檔，並排程同步 6 大工作表
           appendCaseHistory(historyEntry);
           deleteCase(caseId);
+          scheduleGoogleSheetSync();
 
           if (activeDetailCaseId === caseId) {
             setIsDetailOpen(false);
@@ -2103,6 +3936,8 @@ export default function App() {
       return;
     }
     saveBudgetItem(item);
+    syncBudgetCodeToLinkedCases(item.id, item.budgetCode);
+    scheduleGoogleSheetSync();
     showToast(`預算科目「${item.budgetCode} ${item.subjectName}」已儲存！`, 'success');
   };
 
@@ -2117,6 +3952,7 @@ export default function App() {
       return;
     }
     importBudgetItems(imported);
+    scheduleGoogleSheetSync();
     showToast(`已成功匯入／更新 ${imported.length} 筆年度預算項目！`, 'success');
   };
 
@@ -2147,6 +3983,7 @@ export default function App() {
         if (linkedCount > 0) {
           unbindBudgetFromCases(budgetId);
         }
+        scheduleGoogleSheetSync();
         setConfirmConfig(prev => ({ ...prev, isOpen: false }));
         showToast(`已刪除預算項目 ${target.budgetCode}`, 'info');
       }
@@ -2180,6 +4017,7 @@ export default function App() {
       onConfirm: () => {
         batchDeleteBudgetItems(budgetIds);
         budgetIds.forEach(bid => unbindBudgetFromCases(bid));
+        scheduleGoogleSheetSync();
         setConfirmConfig(prev => ({ ...prev, isOpen: false }));
         showToast(`已批次刪除 ${budgetIds.length} 筆預算項目`, 'info');
       }
@@ -2251,17 +4089,57 @@ export default function App() {
             buildTeamDrivePermissionOptions(
               caseItem,
               driveTarget.ownerEmail,
-              driveTarget.requireSharedTeamRoot
+              driveTarget.requireSharedTeamRoot,
+              driveTarget.sharedYearFolderIds
             )
           );
 
           attachDriveFolderToCase(caseItem.id, res.caseFolderId, res.caseFolderUrl);
-          await autoBindAdminSharedRootIfNeeded(res.rootFolderId, activeToken);
-
-          showToast('Google Drive 共用採購資料夾結構建立成功！', 'success', {
-            url: res.caseFolderUrl,
-            label: '開啟 Drive 資料夾'
+          await autoBindAdminSharedRootIfNeeded(res.rootFolderId, activeToken, undefined, {
+            [folderYearLabel]: res.yearFolderId
           });
+          await recordCanonicalYearFolderIfNeeded(folderYearLabel, res.yearFolderId);
+
+          const boundSheetId = await resolveBoundSpreadsheetId(activeToken);
+          let sheetBlocked = false;
+          if (boundSheetId) {
+            const sheetRes = await syncBoundGoogleSheetInPlace(activeToken, boundSheetId);
+            if (!sheetRes.ok) {
+              sheetBlocked = true;
+              showToast(
+                `共用 Drive 資料夾已建立，但總控 Google Sheet（Case_Master）寫入失敗：${sheetRes.error || '權限不足'}`,
+                'error',
+                { url: res.caseFolderUrl, label: '開啟共用 Drive 資料夾' }
+              );
+            }
+          }
+
+          if (!sheetBlocked) {
+            if (firebaseUser) {
+              await syncCasesToPersonalDriveMirror(
+                activeToken,
+                [
+                  {
+                    ...caseItem,
+                    driveRootFolderId: res.caseFolderId,
+                    driveRootFolderUrl: res.caseFolderUrl
+                  }
+                ],
+                undefined,
+                undefined,
+                {
+                  onlyIfPersonalRootExists: false,
+                  excludeRootId: driveTarget.sharedRootId
+                }
+              ).catch((mirrorErr) => {
+                console.warn('個人 Drive 備份鏡像略過:', mirrorErr);
+              });
+            }
+            showToast('Google Drive 共用採購資料夾結構建立成功，並已同步總控表與個人備份！', 'success', {
+              url: res.caseFolderUrl,
+              label: '開啟 Drive 資料夾'
+            });
+          }
         } catch (e: any) {
           handleWorkspaceApiError('建立 Google Drive 資料夾', e);
         } finally {
@@ -2273,7 +4151,7 @@ export default function App() {
     });
   };
 
-  // 8. Google Sheets：建立並同步六工作表採購預算與動態視覺化總控庫
+  // 8. Google Sheets：優先原地同步更新既有的「消防局電信股_採購預算核銷總控庫」，僅在找不到時建立新總控試算表
   const handleExportGoogleSheet = async () => {
     if (
       !ensurePermission(
@@ -2283,27 +4161,35 @@ export default function App() {
     ) {
       return;
     }
-    const preCheck = await ensureTeamDriveTargetReady('建立 Google Sheet 總控庫');
+    const preCheck = await ensureTeamDriveTargetReady('建立／同步 Google Sheet 總控庫');
     if (!preCheck.ok) return;
 
     const token = await requireToken();
     if (!token) return;
 
+    const existingSheetId = await resolveBoundSpreadsheetId(token);
+
     setConfirmConfig({
       isOpen: true,
-      title: '在 Google 雲端建立/同步採購預算與動態圖表總控庫',
-      description: `將在團隊共用「📁 採購管理總目錄 / ${SYSTEM_DATABASE_FOLDER_NAME}」建立整合試算表，包含完整六個工作表（首頁即為動態視覺化儀表板）：`,
+      title: existingSheetId
+        ? '原地同步更新既有 Google Sheet 總控庫（不重複建檔）'
+        : '在 Google 雲端建立採購預算與動態圖表總控庫',
+      description: existingSheetId
+        ? `已偵測到現有「📊 消防局電信股_採購預算核銷總控庫」，將原地把目前最新 ${cases.length} 件採購案、${budgets.length} 筆預算與歷程寫入完整六個工作表，並自動補發團隊編輯權限：`
+        : `將在團隊共用「📁 採購管理總目錄 / ${SYSTEM_DATABASE_FOLDER_NAME}」建立整合試算表，包含完整六個工作表（首頁即為動態視覺化儀表板）：`,
       details: [
         '表 1：【Visual_Dashboard 動態視覺化儀表板】（公式自動彙總並繪製階段、類別與門別圖表）',
         '表 2：【Case_Master 案件主檔】（含歸屬預算代碼、決標額與累計核銷執行率）',
         '表 3：【Case_Timeline 時程細節】（所有案件之 22 個關鍵節點、法定依據與期限）',
         '表 4：【Budget_Master 年度預算總表】（核定額度、去年度對照、動支率與實支使用率）',
         '表 5：【Payment_Reimbursement 履約核銷明細】（按月/季分期請款與15日撥付期限控管）',
-        `表 6：【Case_History 採購異動與刪除歷程】（已記錄 ${caseHistory.length} 筆歷史刪除紀錄）`
+        `表 6：【Case_History 採購異動與刪除歷程】（已記錄 ${caseHistory.length} 筆異動紀錄）`
       ],
-      confirmLabel: '建立 Google Sheet (含視覺化圖表)',
+      confirmLabel: existingSheetId
+        ? '立即原地同步更新 6 大工作表'
+        : '建立 Google Sheet (含視覺化圖表)',
       onConfirm: async () => {
-        const driveTarget = await ensureTeamDriveTargetReady('建立 Google Sheet 總控庫');
+        const driveTarget = await ensureTeamDriveTargetReady('建立／同步 Google Sheet 總控庫');
         if (!driveTarget.ok) {
           setConfirmConfig(prev => ({ ...prev, isOpen: false }));
           return;
@@ -2312,7 +4198,11 @@ export default function App() {
         if (!activeToken) return;
         setConfirmConfig(prev => ({ ...prev, isOpen: false }));
         setIsProcessing(true);
-        setStatusMessage('正在透過 Sheets API 建立六工作表並歸檔至系統資料庫子目錄...');
+        setStatusMessage(
+          existingSheetId
+            ? '正在透過 Sheets API 原地寫入六大工作表並同步全隊編輯權限...'
+            : '正在透過 Sheets API 建立六工作表並歸檔至系統資料庫子目錄...'
+        );
         try {
           const permOptions = buildTeamDrivePermissionOptions(
             undefined,
@@ -2324,40 +4214,121 @@ export default function App() {
             driveTarget.sharedRootId,
             permOptions
           );
-          const res = await createProcurementSpreadsheet(
-            cases,
-            activeToken,
-            dbInfo.dbFolderId,
-            budgets,
-            caseHistory
-          );
-          await syncDriveResourcePermissions(res.spreadsheetId, activeToken, permOptions).catch(
-            () => {}
-          );
-          setCreatedSheetUrl(res.spreadsheetUrl);
-          await repository.saveMeta({ sheetUrl: res.spreadsheetUrl });
+
+          let targetId = existingSheetId;
+          let targetUrl = createdSheetUrl;
+          let wasUpdatedInPlace = false;
+
+          if (targetId) {
+            const syncRes = await syncProcurementSpreadsheet(
+              targetId,
+              cases,
+              activeToken,
+              budgets,
+              caseHistory
+            );
+            targetId = syncRes.spreadsheetId;
+            targetUrl = syncRes.spreadsheetUrl;
+            wasUpdatedInPlace = true;
+          } else {
+            const res = await createProcurementSpreadsheet(
+              cases,
+              activeToken,
+              dbInfo.dbFolderId,
+              budgets,
+              caseHistory
+            );
+            targetId = res.spreadsheetId;
+            targetUrl = res.spreadsheetUrl;
+          }
+
+          await syncDriveResourcePermissions(targetId, activeToken, permOptions).catch(() => {});
+          setCreatedSheetUrl(targetUrl);
+          await repository.saveMeta({ sheetUrl: targetUrl });
           const editableIds = new Set(
             cases.filter((c) => canUserEditCase(workspaceAccess, c)).map((c) => c.id)
           );
-          attachSpreadsheetToAllCases(res.spreadsheetId, res.spreadsheetUrl, editableIds);
+          attachSpreadsheetToAllCases(targetId, targetUrl, editableIds);
           await autoBindAdminSharedRootIfNeeded(dbInfo.rootFolderId, activeToken);
 
           showToast(
-            `採購預算與視覺化圖表六表總控 Google Sheet 已建立並存放於「${SYSTEM_DATABASE_FOLDER_NAME}」！`,
+            wasUpdatedInPlace
+              ? `已原地同步「📊 消防局電信股_採購預算核銷總控庫」全部 6 大工作表（含 ${cases.length} 件採購案），並已更新全體團隊權限！`
+              : `採購預算與視覺化圖表六表總控 Google Sheet 已建立並存放於「${SYSTEM_DATABASE_FOLDER_NAME}」！`,
             'success',
             {
-              url: res.spreadsheetUrl,
+              url: targetUrl,
               label: '立即開啟 Google Sheet'
             }
           );
         } catch (e: any) {
-          handleWorkspaceApiError('建立 Google Sheet', e);
+          handleWorkspaceApiError(existingSheetId ? '同步 Google Sheet' : '建立 Google Sheet', e);
         } finally {
           setIsProcessing(false);
           setStatusMessage('');
         }
       }
     });
+  };
+
+  // 8-B. 一鍵聯動同步 Firestore「/workspaces/tfd_telecom_main/Case_Master」⇄ Google Sheet「Case_Master」
+  const handleSyncSheetCaseMaster = async () => {
+    if (
+      !ensurePermission(
+        workspaceAccess.permissions.canExportWorkspace,
+        '您目前的權限角色無法執行 Firestore Case_Master 與總控 Google Sheet 雙向同步。'
+      )
+    ) {
+      return;
+    }
+    if (!firebaseUser) {
+      handleGoogleSignIn();
+      return;
+    }
+    const token = await requireToken();
+    if (!token) return;
+
+    setIsProcessing(true);
+    setStatusMessage(
+      '正在雙向同步 Firestore tfd_telecom_main/Case_Master ⇄ Google Sheet 總控庫 Case_Master...'
+    );
+    try {
+      const res = await syncSheetCaseMasterWithFirestore(token, {
+        allowCreateSheetIfMissing: true,
+        forceFirestorePush: true
+      });
+      if (!res.ok) {
+        if (res.error?.includes('GOOGLE_AUTH_EXPIRED') || res.error?.includes('GOOGLE_SCOPE_MISSING')) {
+          handleWorkspaceApiError('同步 Firestore Case_Master ⇄ Sheet', new Error(res.error));
+          return;
+        }
+        showToast(
+          `Firestore Case_Master ⇄ 總控 Sheet 同步失敗：${res.error || '請確認授權與權限設定'}`,
+          'error'
+        );
+        return;
+      }
+
+      const deltaParts: string[] = [];
+      if (res.addedFromSheetCount > 0) deltaParts.push(`自 Sheet 匯入 ${res.addedFromSheetCount} 件`);
+      if (res.updatedFromSheetCount > 0) deltaParts.push(`自 Sheet 更新 ${res.updatedFromSheetCount} 件`);
+      if (res.addedBudgetsCount > 0) deltaParts.push(`匯入 ${res.addedBudgetsCount} 筆預算`);
+      if (res.uploadedToFirestoreCount > 0) {
+        deltaParts.push(`寫入 Firestore Case_Master ${res.uploadedToFirestoreCount} 件`);
+      }
+      const deltaSummary = deltaParts.length > 0 ? `（${deltaParts.join('、')}）` : '';
+
+      showToast(
+        `已完成 Firestore「tfd_telecom_main / Case_Master」與總控 Sheet「Case_Master」雙向聯動同步${deltaSummary}，雲端共 ${res.firestoreCasesCount} 件採購案！`,
+        'success',
+        res.spreadsheetUrl ? { url: res.spreadsheetUrl, label: '開啟總控 Sheet' } : undefined
+      );
+    } catch (e: any) {
+      handleWorkspaceApiError('同步 Firestore Case_Master ⇄ Sheet', e);
+    } finally {
+      setIsProcessing(false);
+      setStatusMessage('');
+    }
   };
 
   // 9. Google Calendar：同步法定期程至日曆
@@ -2772,7 +4743,9 @@ export default function App() {
     ) {
       return;
     }
-    const driveTarget = await ensureTeamDriveTargetReady('從 Google Drive 掃描查核／還原案件');
+    const driveTarget = await ensureTeamDriveTargetReady('從 Google Drive 掃描查核／還原案件', {
+      allowSharedYearDiscovery: true
+    });
     if (!driveTarget.ok) return;
 
     const token = await requireToken();
@@ -2787,14 +4760,97 @@ export default function App() {
         cases,
         budgets,
         driveTarget.sharedRootId,
-        { requireSharedTeamRoot: driveTarget.requireSharedTeamRoot, targetFiscalYear }
+        {
+          requireSharedTeamRoot: driveTarget.requireSharedTeamRoot,
+          preferredSpreadsheetUrl: latestSnapshotRef.current.sheetUrl,
+          targetFiscalYear,
+          teamMembers: latestTeamMembersRef.current,
+          sharedDriveOwnerEmail: sharedDriveConfig?.sharedDriveOwnerEmail || BOOTSTRAP_ADMIN_EMAIL
+        }
       );
+      if (res.discoveredRootFolderId && !sharedDriveConfig?.sharedDriveRootFolderId) {
+        setSharedDriveConfig((prev) =>
+          prev?.sharedDriveRootFolderId
+            ? prev
+            : {
+                sharedDriveRootFolderId: res.discoveredRootFolderId!,
+                sharedDriveRootFolderUrl:
+                  res.discoveredRootFolderUrl ||
+                  `https://drive.google.com/drive/folders/${res.discoveredRootFolderId}`,
+                sharedDriveOwnerEmail: sharedDriveConfig?.sharedDriveOwnerEmail || BOOTSTRAP_ADMIN_EMAIL,
+                sharedYearFolderIds: prev?.sharedYearFolderIds
+              }
+        );
+      }
       if (res.spreadsheetUrl && !createdSheetUrl) {
         setCreatedSheetUrl(res.spreadsheetUrl);
-        await repository.saveMeta({ sheetUrl: res.spreadsheetUrl });
+        if (workspaceAccess.permissions.canExportWorkspace) {
+          await repository.saveMeta({ sheetUrl: res.spreadsheetUrl });
+        }
       }
 
-      if (res.recoveredCases.length === 0) {
+      const normCaseKey = (val?: string) =>
+        String(val || '')
+          .trim()
+          .replace(/[－—–]/g, '-')
+          .replace(/\s+/g, '')
+          .toLowerCase();
+      const lastHistoryByKey = new Map<string, CaseHistoryEntry>();
+      [...latestSnapshotRef.current.caseHistory]
+        .sort((a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime())
+        .forEach((h) => {
+          const k = normCaseKey(h.caseNumber);
+          if (k) lastHistoryByKey.set(k, h);
+        });
+      const lastDeletedTsByKey = new Map<string, number>();
+      lastHistoryByKey.forEach((entry, k) => {
+        if (entry.action === 'deleted') {
+          const ts = new Date(entry.timestamp || 0).getTime();
+          lastDeletedTsByKey.set(k, Number.isFinite(ts) ? ts : 0);
+        }
+      });
+
+      const eligibleRecoveredCases = res.recoveredCases.filter((rc) => {
+        const k = normCaseKey(rc.caseNumber);
+        if (k && lastDeletedTsByKey.has(k)) {
+          const deletedTs = lastDeletedTsByKey.get(k) || 0;
+          const folderTimingStr = res.folderTimingsByCaseId?.[rc.id];
+          const folderTs = folderTimingStr ? new Date(folderTimingStr).getTime() : 0;
+          const isNewerFolder = Number.isFinite(folderTs) && folderTs > deletedTs;
+          const hasActiveSheetRow = Boolean(rc.memo?.includes('總控試算表'));
+          if (!isNewerFolder && !hasActiveSheetRow) return false;
+        }
+        return true;
+      });
+
+      const backfillMap = new Map(res.backfillAssignees.map((b) => [b.caseId, b]));
+      let backfilledCount = 0;
+
+      if (eligibleRecoveredCases.length === 0) {
+        if (res.backfillAssignees.length > 0 && workspaceAccess.role === 'admin') {
+          const changedIds = backfillCaseAttributions(res.backfillAssignees);
+          backfilledCount = changedIds.length;
+        }
+        if (backfilledCount > 0) {
+          if (syncSessionRef.current && syncModeRef.current === 'auto_bidirectional') {
+            const syncRes = await syncSessionRef.current.forceSyncNow(latestSnapshotRef.current);
+            if (syncRes.error) {
+              showToast(
+                `已修正 ${backfilledCount} 件既有案件之原承辦人歸屬，但寫入團隊雲端失敗：${syncRes.error}`,
+                'error'
+              );
+              return;
+            }
+            hasPendingOutgoingSyncRef.current = false;
+          }
+          showToast(
+            syncModeRef.current === 'manual_commit'
+              ? `已從 Google Drive／總控表校正 ${backfilledCount} 件案件之原承辦人歸屬，確認後請點上方「變更存儲」寫入雲端！`
+              : `已從 Google Drive／總控表校正 ${backfilledCount} 件案件之原承辦人歸屬並同步團隊雲端！`,
+            'success'
+          );
+          return;
+        }
         showToast(
           `已掃描 ${res.scannedFoldersCount} 個 Drive 案件資料夾${yearText}，該年度案件皆已同步於系統清單中（或 Drive 尚無其他年度案件）。`,
           'info'
@@ -2802,19 +4858,83 @@ export default function App() {
         return;
       }
 
-      const ownerUid = firebaseUser?.uid || user?.uid;
-      const ownerEmail = normalizeEmail(firebaseUser?.email || user?.email);
-      const ownerName = firebaseUser?.displayName || user?.displayName || undefined;
+      const fallbackUid = firebaseUser?.uid || user?.uid;
+      const fallbackEmail = normalizeEmail(firebaseUser?.email || user?.email);
+      const fallbackName = firebaseUser?.displayName || user?.displayName || undefined;
+      const isAdminActor = workspaceAccess.role === 'admin';
 
-      const stampedRecovered = res.recoveredCases.map((c) => ({
-        ...c,
-        createdByUid: c.createdByUid || ownerUid,
-        createdByEmail: c.createdByEmail || ownerEmail || undefined,
-        createdByName: c.createdByName || ownerName
-      }));
+      const updatedExistingCases = cases.map((c) => {
+        const hit = backfillMap.get(c.id);
+        if (!hit || !isAdminActor) return c;
+        const currentAssignedEmail = normalizeEmail(c.assignedToEmail);
+        const currentAssignedName = c.assignedToName?.trim() || '';
+        const incomingAssignedEmail = normalizeEmail(hit.assignedToEmail);
+        const incomingAssignedName = hit.assignedToName?.trim() || '';
+        const isAdminPlaceholder =
+          Boolean(c.memo?.includes('自動掃描還原')) &&
+          currentAssignedEmail === BOOTSTRAP_ADMIN_EMAIL &&
+          Boolean(incomingAssignedEmail && incomingAssignedEmail !== BOOTSTRAP_ADMIN_EMAIL);
+        const canBackfillAssignee =
+          !currentAssignedEmail || !currentAssignedName || isAdminPlaceholder;
 
-      const mergedCases = replaceAllCases([...cases, ...stampedRecovered], {
-        markDirty: true
+        const nextAssignedEmail = canBackfillAssignee
+          ? incomingAssignedEmail || currentAssignedEmail || undefined
+          : currentAssignedEmail || undefined;
+        const nextAssignedName = canBackfillAssignee
+          ? incomingAssignedName || currentAssignedName || undefined
+          : currentAssignedName || undefined;
+        const nextCreatedByEmail =
+          normalizeEmail(c.createdByEmail) || normalizeEmail(hit.createdByEmail) || undefined;
+        const nextCreatedByName =
+          c.createdByName?.trim() || hit.createdByName?.trim() || undefined;
+
+        if (
+          nextAssignedEmail === c.assignedToEmail &&
+          nextAssignedName === c.assignedToName &&
+          nextCreatedByEmail === c.createdByEmail &&
+          nextCreatedByName === c.createdByName
+        ) {
+          return c;
+        }
+        backfilledCount += 1;
+        return {
+          ...c,
+          assignedToEmail: nextAssignedEmail,
+          assignedToName: nextAssignedName,
+          createdByEmail: nextCreatedByEmail,
+          createdByName: nextCreatedByName
+        };
+      });
+
+      const dirtyRecoveredIds: string[] = [];
+      const stampedRecovered = eligibleRecoveredCases.map((c) => {
+        const resolvedEmail =
+          normalizeEmail(c.assignedToEmail || c.createdByEmail) || fallbackEmail;
+        const resolvedName =
+          c.assignedToName?.trim() ||
+          c.createdByName?.trim() ||
+          fallbackName ||
+          (resolvedEmail ? resolvedEmail.split('@')[0] : undefined);
+        const stampedCase = {
+          ...c,
+          createdByUid: c.createdByUid || fallbackUid,
+          createdByEmail: c.createdByEmail || resolvedEmail || undefined,
+          createdByName: c.createdByName || resolvedName,
+          assignedToEmail: c.assignedToEmail || resolvedEmail || undefined,
+          assignedToName: c.assignedToName || resolvedName
+        };
+        if (
+          isAdminActor ||
+          (fallbackEmail && normalizeEmail(stampedCase.createdByEmail) === fallbackEmail)
+        ) {
+          dirtyRecoveredIds.push(stampedCase.id);
+        }
+        return stampedCase;
+      });
+
+      const mergedCases = replaceAllCases([...updatedExistingCases, ...stampedRecovered], {
+        markDirty: isAdminActor,
+        dirtyIds: isAdminActor ? undefined : dirtyRecoveredIds
       });
       if (!selectedCaseId || !mergedCases.some((c) => c.id === selectedCaseId)) {
         if (stampedRecovered[0]) setSelectedCaseId(stampedRecovered[0].id);
@@ -2823,11 +4943,16 @@ export default function App() {
       const needsBudgetFill = stampedRecovered.some((c) => c.budgetAmount === 0);
       const syncMsgParts = [
         `已從 Google Drive 掃描救回 ${stampedRecovered.length} 件採購案`,
-        res.verifiedFilesCount > 0 ? `並自動核對還原 ${res.verifiedFilesCount} 項節點檔案` : '',
-        res.sheetFound ? '（已比對總控試算表還原金額與廠商）' : ''
+        backfilledCount > 0 ? `並修正 ${backfilledCount} 件原承辦人歸屬` : '',
+        res.verifiedFilesCount > 0 ? `、核對還原 ${res.verifiedFilesCount} 項節點檔案` : '',
+        res.sheetFound ? '（已比對總控試算表還原金額、廠商與承辦人）' : ''
       ].filter(Boolean);
 
-      if (syncSessionRef.current) {
+      if (
+        syncSessionRef.current &&
+        syncModeRef.current === 'auto_bidirectional' &&
+        (isAdminActor || dirtyRecoveredIds.length > 0)
+      ) {
         const syncRes = await syncSessionRef.current.forceSyncNow({
           cases: mergedCases,
           budgets,
@@ -2842,12 +4967,18 @@ export default function App() {
           );
           return;
         }
+        hasPendingOutgoingSyncRef.current = false;
       }
 
+      const commitHint = !isAdminActor && dirtyRecoveredIds.length === 0
+        ? '（已自團隊共用 Drive／總控表唯讀載入至看板）'
+        : syncModeRef.current === 'manual_commit'
+          ? '；目前採手動存儲模式，確認無誤後請點擊上方「變更存儲」寫入團隊雲端'
+          : '，並已同步寫入團隊雲端資料庫';
       showToast(
         needsBudgetFill
-          ? `${syncMsgParts.join('')}！請點擊各案「編輯」補填預算金額與綁定科目，並建議順便「上傳覆寫同步檔」。`
-          : `${syncMsgParts.join('')}，並已同步寫入團隊雲端資料庫！`,
+          ? `${syncMsgParts.join('')}！請點擊各案「編輯」補填預算金額與綁定科目${commitHint}。`
+          : `${syncMsgParts.join('')}${commitHint}！`,
         'success'
       );
     } catch (e: any) {
@@ -3034,6 +5165,9 @@ export default function App() {
         onGoogleSignIn={handleGoogleSignIn}
         onGoogleSignOut={handleGoogleSignOut}
         onForceCloudSync={handleForceCloudSync}
+        pendingDirtyCount={pendingDirtyCount}
+        hasSyncError={cloudSyncDiagnostics?.status === 'error'}
+        syncMode={syncMode}
         onlineCollaborators={onlineCollaborators}
         currentUid={firebaseUser?.uid}
         urgentCount={urgentCount}
@@ -3067,6 +5201,36 @@ export default function App() {
 
       {firebaseUser?.emailVerified &&
         workspaceAccess.status === 'authorized' &&
+        workspaceAccess.role === 'admin' &&
+        isCloudHydrated &&
+        (!accessToken || isAutoDriveGovernanceRunning) && (
+          <div className="bg-sky-50 border-b border-sky-200 px-3 sm:px-6 py-2 text-xs text-sky-950">
+            <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+              {isAutoDriveGovernanceRunning ? (
+                <span className="font-semibold text-sky-900">
+                  正在啟動並自動執行「一鍵啟用／同步全體成員共用 Drive 權限 ＋ 整理各年度資料夾」...
+                </span>
+              ) : (
+                <>
+                  <span>
+                    已連線團隊雲端資料庫；因瀏覽器重整不會保留 Google Drive 短期授權，點擊右側即可立即授權並自動執行<strong>「一鍵同步共用權限 ＋ 整理各年度 Drive 資料夾」</strong>。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignIn}
+                    disabled={isLoggingIn}
+                    className="px-3 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 text-white font-bold text-[11px] transition-colors disabled:opacity-50 shrink-0"
+                  >
+                    {isLoggingIn ? '授權中...' : '授權 Drive 並自動同步整併'}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+      {firebaseUser?.emailVerified &&
+        workspaceAccess.status === 'authorized' &&
         (cloudSyncDiagnostics?.status === 'error' || pendingDirtyCount > 0) && (
           <div className="bg-amber-50 border-b border-amber-300 px-3 sm:px-6 py-2.5 text-xs text-amber-950">
             <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
@@ -3074,7 +5238,9 @@ export default function App() {
                 <div className="font-bold text-amber-900">
                   {cloudSyncDiagnostics?.status === 'error'
                     ? '團隊雲端同步發生異常，部分變更暫存於本機尚未送達其他裝置'
-                    : `本機尚有 ${pendingDirtyCount} 件採購案件修改尚未完成雲端同步`}
+                    : syncMode === 'manual_commit'
+                      ? `手動變更存儲待寫入：本機尚有 ${pendingDirtyCount} 筆變更等待點擊「變更存儲」`
+                      : `本機尚有 ${pendingDirtyCount} 筆修改尚未完成雲端同步`}
                 </div>
                 <div className="text-[11px] text-amber-800 break-all">
                   {cloudSyncDiagnostics?.lastError
@@ -3083,7 +5249,9 @@ export default function App() {
                           ? `（路徑：${cloudSyncDiagnostics.lastErrorPath}）`
                           : ''
                       }`
-                    : '為避免與其他同仁的雲端資料產生落差，請點擊右側按鈕立即重試上傳或改以雲端最新進度覆蓋。'}
+                    : syncMode === 'manual_commit'
+                      ? `目前已暫停背景雙向自動同步，改以「手動變更存儲」為最終準據：本機待寫入（案件編修 ${pendingCloudCounts.dirtyCasesCount}、刪除案件 ${pendingCloudCounts.deletedCasesCount}、預算異動 ${pendingCloudCounts.dirtyBudgetsCount + pendingCloudCounts.deletedBudgetsCount}），確認無誤後請點右側按鈕存儲至雲端。`
+                      : '為避免與其他同仁的雲端資料產生落差，請點擊右側按鈕立即重試上傳或改以雲端最新進度覆蓋。'}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -3093,7 +5261,7 @@ export default function App() {
                   disabled={isCloudSyncing}
                   className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] transition-colors disabled:opacity-50"
                 >
-                  {isCloudSyncing ? '同步中...' : '立即重試同步至雲端'}
+                  {isCloudSyncing ? '變更存儲同步中...' : '變更存儲（立即寫入雲端）'}
                 </button>
                 <button
                   type="button"
@@ -3281,6 +5449,7 @@ export default function App() {
             }}
             onDeleteCase={handleDeleteCase}
             onExportGoogleSheet={handleExportGoogleSheet}
+            onSyncSheetCaseMaster={handleSyncSheetCaseMaster}
             onImportCarryoverCase={handleOpenCarryoverPicker}
             onAuditOtherYearCases={handleRecoverCasesFromDrive}
             isSheetExporting={isProcessing}
@@ -3315,6 +5484,7 @@ export default function App() {
                 return;
               }
               applyCaseNodesBatch(caseId, updatedNodes);
+              scheduleGoogleSheetSync();
               showToast('已依採購法上下位條件完成 22 節點開關建議調整（仍可隨時手動切換個別節點）。', 'success');
             }}
             onVerifyCompleteNode={handleVerifyAndCompleteNode}
@@ -3526,6 +5696,9 @@ export default function App() {
         initialTab={detailInitialTab}
         budgets={budgets}
         allCases={cases}
+        teamMembers={teamMembers}
+        canAssignHandler={canUserAssignHandler(workspaceAccess)}
+        onUpdateCaseAssignee={handleUpdateCaseAssignee}
         canEditCase={activeCaseForDetail ? canUserEditCase(workspaceAccess, activeCaseForDetail) : true}
         canDeleteCase={workspaceAccess.permissions.canDeleteCase}
         canManageBilling={activeCaseForDetail ? canUserEditBilling(workspaceAccess, activeCaseForDetail) : true}
@@ -3556,6 +5729,9 @@ export default function App() {
         onUpdateCaseBilling={handleUpdateCaseBilling}
         onUpdateFollowOnExpansion={handleUpdateCaseFollowOn}
         onCreateFollowOnChild={handleCreateFollowOnChild}
+        onSaveAndSyncChanges={handleForceCloudSync}
+        pendingDirtyCount={pendingDirtyCount}
+        isCloudSyncing={isCloudSyncing}
       />
 
       <GoogleWorkspaceModal
@@ -3567,7 +5743,14 @@ export default function App() {
         onGoogleSignIn={handleGoogleSignIn}
         onCreateDriveFolders={handleCreateDriveFolder}
         onSyncAllCasesFromDrive={handleSyncAllCasesFromDrive}
+        onConsolidateAndMirrorPersonalDrive={handleConsolidateAndMirrorPersonalDrive}
+        onImportPersonalDriveCases={
+          workspaceAccess.permissions.canCreateCase
+            ? handleImportPersonalDriveCasesToTeam
+            : undefined
+        }
         onCreateGoogleSheet={handleExportGoogleSheet}
+        onSyncSheetCaseMaster={handleSyncSheetCaseMaster}
         onSyncCalendar={handleSyncCalendar}
         onCreateDocMemo={handleCreateDocMemo}
         onCreateVendorForm={handleCreateVendorForm}
@@ -3581,6 +5764,8 @@ export default function App() {
         }
         isProcessing={isProcessing}
         isSyncingDrive={isDriveVerifying}
+        isMirroringPersonalDrive={isMirroringPersonalDrive}
+        isImportingPersonalDrive={isImportingPersonalDrive}
         activeStatusMessage={statusMessage}
         createdSpreadsheetUrl={createdSheetUrl}
         canExportWorkspace={workspaceAccess.permissions.canExportWorkspace}
@@ -3594,7 +5779,8 @@ export default function App() {
         user={user}
         firebaseUser={firebaseUser}
         onGoogleSignIn={handleGoogleSignIn}
-        spreadsheetId={cases[0]?.spreadsheetId || ''}
+        spreadsheetId={extractSpreadsheetIdFromUrl(createdSheetUrl) || cases[0]?.spreadsheetId || ''}
+        spreadsheetUrl={createdSheetUrl}
         onSaveStateToDrive={handleSaveStateToDrive}
         onLoadStateFromDrive={handleLoadStateFromDrive}
         onRecoverCasesFromDrive={handleRecoverCasesFromDrive}
@@ -3613,6 +5799,8 @@ export default function App() {
         sharedDriveConfig={sharedDriveConfig}
         lastDriveSyncAt={lastDriveSyncAt}
         pendingDirtyCount={pendingDirtyCount}
+        syncMode={syncMode}
+        onChangeSyncMode={handleChangeSyncMode}
         casesCount={cases.length}
         budgetsCount={budgets.length}
         availableFiscalYears={availableFiscalYears}
@@ -3655,6 +5843,9 @@ export default function App() {
         targetStage={stageTransition.targetStage}
         accessToken={accessToken}
         sharedDriveRootFolderId={sharedDriveRootId}
+        requireSharedTeamRoot={
+          workspaceAccess.status === 'authorized' && workspaceAccess.role !== 'admin'
+        }
         onClose={() => setStageTransition(prev => ({ ...prev, isOpen: false }))}
         onConfirm={handleConfirmStageTransition}
         onCreateDriveFolder={handleCreateDriveFolder}
@@ -3701,9 +5892,16 @@ export default function App() {
             saved
           ];
           const liveToken = getCachedAccessToken();
+          const { rootId: existingRootId } = await resolveEffectiveSharedDriveRootId().catch(() => ({
+            rootId: undefined
+          }));
           const linkedSheetId =
             extractSpreadsheetIdFromUrl(createdSheetUrl) ||
             cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
+            (liveToken
+              ? (await findSharedProcurementSpreadsheet(liveToken, existingRootId).catch(() => null))
+                  ?.spreadsheetId
+              : undefined) ||
             undefined;
 
           if (!liveToken) {
@@ -3722,7 +5920,6 @@ export default function App() {
           }
 
           try {
-            const { rootId: existingRootId } = await resolveEffectiveSharedDriveRootId();
             if (!existingRootId) {
               const setupRes = await setupSharedTeamDriveRoot(
                 liveToken,
@@ -3736,7 +5933,8 @@ export default function App() {
               const nextConfig: TeamWorkspaceDriveConfig = {
                 sharedDriveRootFolderId: setupRes.rootFolderId,
                 sharedDriveRootFolderUrl: setupRes.rootFolderUrl,
-                sharedDriveOwnerEmail: ownerEmail
+                sharedDriveOwnerEmail: ownerEmail,
+                sharedYearFolderIds: setupRes.canonicalYearFolderIds
               };
               await saveSharedTeamDriveMeta(nextConfig);
               setSharedDriveConfig(nextConfig);

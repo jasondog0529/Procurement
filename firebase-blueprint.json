@@ -1,8 +1,44 @@
 {
   "entities": {
+    "WorkspaceRoot": {
+      "title": "WorkspaceRoot",
+      "description": "團隊共用工作區根節點索引文件（/workspaces/{workspaceId}）",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "schemaVersion": {
+          "type": "integer"
+        },
+        "initialized": {
+          "type": "boolean"
+        },
+        "serverCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "workspaceId", "name", "schemaVersion", "initialized", "serverCreatedAt", "serverUpdatedAt"]
+    },
     "WorkspaceMeta": {
       "title": "WorkspaceMeta",
-      "description": "個人或團隊雲端工作區同步狀態與共用 Google Sheet 連結中繼資料",
+      "description": "個人或團隊雲端工作區同步狀態、Google Sheet 總控庫與共用 Google Drive 總目錄中繼設定",
       "type": "object",
       "properties": {
         "ownerUid": {
@@ -20,6 +56,10 @@
         "initialized": {
           "type": "boolean",
           "description": "是否已完成首次雲端工作區資料同步"
+        },
+        "schemaVersion": {
+          "type": "integer",
+          "description": "雲端關聯資料庫結構版本（2 = Sheet 分頁正規化架構）"
         },
         "sheetUrl": {
           "type": "string",
@@ -46,6 +86,10 @@
           "maxLength": 200,
           "description": "團隊共用 Google Drive 總目錄擁有者（管理員）Email"
         },
+        "sharedYearFolderIds": {
+          "type": "object",
+          "description": "各民國會計年度於共用 Google Drive 總目錄下對應之唯一標準資料夾 ID 對照表"
+        },
         "serverCreatedAt": {
           "type": "string",
           "format": "date-time",
@@ -61,7 +105,7 @@
     },
     "WorkspaceMemberDoc": {
       "title": "WorkspaceMemberDoc",
-      "description": "團隊工作區成員帳號、職稱與 RBAC 角色細部權限設定（含 Email PII，僅限管理員列表與本人讀取）",
+      "description": "團隊工作區成員帳號、職稱與 RBAC 角色細部權限設定（Permission_Management，含 Email PII，僅限管理員列表與本人讀取）",
       "type": "object",
       "properties": {
         "id": {
@@ -96,7 +140,7 @@
         },
         "permissions": {
           "type": "object",
-          "description": "細部功能權限設定旗標物件"
+          "description": "細部功能權限設定旗標物件（8 項授權開關）"
         },
         "addedByEmail": {
           "type": "string",
@@ -135,7 +179,7 @@
     },
     "ProcurementCaseDoc": {
       "title": "ProcurementCaseDoc",
-      "description": "政府採購 5 大階段 22 節點標案主檔暨履約分期核銷紀錄（含承辦歸屬欄位）",
+      "description": "採購案件主檔（Case_Master）：關聯上層 Budget_Master 與母案／後續擴充，並作為 Case_Timeline（22節點）與 Payment_Reimbursement（核銷分期）之主鍵上層",
       "type": "object",
       "properties": {
         "id": {
@@ -172,11 +216,24 @@
           "type": "string",
           "maxLength": 128
         },
+        "budgetCode": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "關聯上層 Budget_Master 之預算科目代碼"
+        },
         "budgetAmount": {
           "type": "number"
         },
         "awardAmount": {
           "type": "number"
+        },
+        "reimbursedAmount": {
+          "type": "number",
+          "description": "由下層 Payment_Reimbursement 彙算之累計實支核銷金額"
+        },
+        "reimbursementRate": {
+          "type": "number",
+          "description": "實支核銷率（百分比）"
         },
         "tenderMethod": {
           "type": "string",
@@ -222,7 +279,7 @@
         },
         "installments": {
           "type": "array",
-          "description": "履約分期付款與核銷明細陣列（上限 120 期）"
+          "description": "履約分期付款與核銷明細快取陣列（同步至 Payment_Reimbursement 集合，上限 120 期）"
         },
         "driveRootFolderId": {
           "type": "string",
@@ -270,7 +327,7 @@
         },
         "nodes": {
           "type": "array",
-          "description": "政府採購關鍵節點陣列（上限 30 個節點）"
+          "description": "政府採購 22 關鍵節點快取陣列（同步至 Case_Timeline 集合，上限 30 個節點）"
         },
         "createdAt": {
           "type": "string",
@@ -356,9 +413,149 @@
         "serverUpdatedAt"
       ]
     },
+    "CaseTimelineDoc": {
+      "title": "CaseTimelineDoc",
+      "description": "採購生命週期 22 個法定節點明細（Case_Timeline）：從屬上層 Case_Master，節點實際完成日與檔案驗證嚴格以 Google Drive 對應階段子資料夾（01~05）檢核結果為準",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "caseId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "caseNumber": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "caseName": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "code": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "stageId": {
+          "type": "string",
+          "enum": [
+            "stage_1_prep",
+            "stage_2_tender",
+            "stage_3_award",
+            "stage_4_execution",
+            "stage_5_acceptance"
+          ]
+        },
+        "stageName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "legalReference": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "isRequired": {
+          "type": "boolean"
+        },
+        "isEnabled": {
+          "type": "boolean"
+        },
+        "targetDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "actualDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "alertDaysAhead": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed", "in_progress", "upcoming", "overdue", "skipped"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "driveSubfolderName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "driveUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "driveMatchedFileName": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "driveMatchedFileUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "driveVerifiedAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "calendarEventId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "serverCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "caseId",
+        "caseNumber",
+        "caseName",
+        "code",
+        "name",
+        "stageId",
+        "stageName",
+        "isRequired",
+        "isEnabled",
+        "targetDate",
+        "alertDaysAhead",
+        "status",
+        "updatedAt",
+        "serverCreatedAt",
+        "serverUpdatedAt"
+      ]
+    },
     "BudgetItemDoc": {
       "title": "BudgetItemDoc",
-      "description": "機關年度預算科目額度與跨年度基準對照項目",
+      "description": "機關年度預算科目主檔（Budget_Master）：額度核定、流用調整、跨年度基準對照暨關聯採購案即時彙算",
       "type": "object",
       "properties": {
         "id": {
@@ -427,6 +624,30 @@
         "adjustedAmount": {
           "type": "number"
         },
+        "totalBudget": {
+          "type": "number"
+        },
+        "committedAmount": {
+          "type": "number"
+        },
+        "contractSavings": {
+          "type": "number"
+        },
+        "reimbursedAmount": {
+          "type": "number"
+        },
+        "remainingAvailable": {
+          "type": "number"
+        },
+        "commitRate": {
+          "type": "number"
+        },
+        "executionRate": {
+          "type": "number"
+        },
+        "linkedCaseCount": {
+          "type": "integer"
+        },
         "lastYearApproved": {
           "type": "number"
         },
@@ -472,9 +693,134 @@
         "serverUpdatedAt"
       ]
     },
+    "PaymentReimbursementDoc": {
+      "title": "PaymentReimbursementDoc",
+      "description": "履約分期計價與 15 日法定撥付核銷明細（Payment_Reimbursement）：從屬於 Case_Master 與上層 Budget_Master",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "caseId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fiscalYear": {
+          "type": "integer"
+        },
+        "caseNumber": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "caseName": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "budgetItemId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "budgetCode": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "paymentFrequency": {
+          "type": "string",
+          "enum": ["once", "monthly", "quarterly", "semiannual", "milestone"]
+        },
+        "installmentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "periodIndex": {
+          "type": "integer"
+        },
+        "periodLabel": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "plannedAmount": {
+          "type": "number"
+        },
+        "inspectionDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "invoiceReceivedDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "statutoryPayDeadline": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "reimbursedDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "reimbursedAmount": {
+          "type": "number"
+        },
+        "voucherNo": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "status": {
+          "type": "string",
+          "enum": ["scheduled", "pending_review", "reimbursing", "paid"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "serverCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "caseId",
+        "fiscalYear",
+        "caseNumber",
+        "caseName",
+        "paymentFrequency",
+        "installmentId",
+        "periodIndex",
+        "periodLabel",
+        "dueDate",
+        "plannedAmount",
+        "reimbursedAmount",
+        "status",
+        "updatedAt",
+        "serverCreatedAt",
+        "serverUpdatedAt"
+      ]
+    },
     "CaseHistoryDoc": {
       "title": "CaseHistoryDoc",
-      "description": "採購案件刪除與異動稽核歷程紀錄（含操作帳號 PII，限定管理員或擁有者讀取）",
+      "description": "採購案件新增、變更與刪除稽核歷程紀錄（Case_History，含操作帳號 PII，限定管理員讀取）",
       "type": "object",
       "properties": {
         "id": {
@@ -574,9 +920,104 @@
         "serverCreatedAt"
       ]
     },
+    "VisualDashboardDoc": {
+      "title": "VisualDashboardDoc",
+      "description": "總庫視覺化儀表板即時彙總指標文件（Visual_Dashboard），彙整案件總數、預算額度、核銷實支與 5 大階段／採購類別分佈",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "totalCasesCount": {
+          "type": "integer"
+        },
+        "totalBudgetCount": {
+          "type": "integer"
+        },
+        "totalApprovedBudget": {
+          "type": "number"
+        },
+        "totalAvailableBudget": {
+          "type": "number"
+        },
+        "totalCaseBudget": {
+          "type": "number"
+        },
+        "totalAwardAmount": {
+          "type": "number"
+        },
+        "totalContractSavings": {
+          "type": "number"
+        },
+        "totalReimbursedAmount": {
+          "type": "number"
+        },
+        "totalRemainingAvailable": {
+          "type": "number"
+        },
+        "avgProgressPercentage": {
+          "type": "number"
+        },
+        "reimbursementRate": {
+          "type": "number"
+        },
+        "stageDistribution": {
+          "type": "array",
+          "description": "5 大生命週期階段統計陣列（上限 10 筆）"
+        },
+        "categoryDistribution": {
+          "type": "array",
+          "description": "採購類別佔比統計陣列（上限 10 筆）"
+        },
+        "accountTypeSummary": {
+          "type": "array",
+          "description": "經常門／資本門預算動支與實支比較陣列（上限 5 筆）"
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "serverCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "totalCasesCount",
+        "totalBudgetCount",
+        "totalApprovedBudget",
+        "totalAvailableBudget",
+        "totalCaseBudget",
+        "totalAwardAmount",
+        "totalContractSavings",
+        "totalReimbursedAmount",
+        "totalRemainingAvailable",
+        "avgProgressPercentage",
+        "reimbursementRate",
+        "stageDistribution",
+        "categoryDistribution",
+        "accountTypeSummary",
+        "updatedAt",
+        "serverCreatedAt",
+        "serverUpdatedAt"
+      ]
+    },
     "WorkspacePresenceDoc": {
       "title": "WorkspacePresenceDoc",
-      "description": "團隊工作區即時在線與協作編輯狀態（Google Sheets 風格右上角同時在線人數／編輯頭像提示）",
+      "description": "團隊工作區即時在線與協作編輯狀態",
       "type": "object",
       "properties": {
         "id": {
@@ -648,45 +1089,81 @@
     }
   },
   "firestore": {
-    "/users/{userId}/meta/{docId}": {
-      "schema": { "$ref": "#/entities/WorkspaceMeta" },
-      "description": "使用者個人雲端工作區中繼資料（保留向下相容）"
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRoot" },
+      "description": "團隊共用工作區根文件（對應 Google Sheets 總控庫工作區入口）"
     },
-    "/users/{userId}/cases/{caseId}": {
-      "schema": { "$ref": "#/entities/ProcurementCaseDoc" },
-      "description": "使用者個人名下採購案件（保留向下相容）"
-    },
-    "/users/{userId}/budgets/{budgetId}": {
-      "schema": { "$ref": "#/entities/BudgetItemDoc" },
-      "description": "使用者個人名下年度預算科目（保留向下相容）"
-    },
-    "/users/{userId}/caseHistory/{historyId}": {
-      "schema": { "$ref": "#/entities/CaseHistoryDoc" },
-      "description": "使用者個人名下案件異動歷程（保留向下相容）"
-    },
-    "/workspaces/{workspaceId}/meta/{docId}": {
+    "/workspaces/{workspaceId}/Workspace_Meta/{docId}": {
       "schema": { "$ref": "#/entities/WorkspaceMeta" },
       "description": "團隊共用工作區中繼設定（docId = workspace）"
     },
-    "/workspaces/{workspaceId}/members/{memberId}": {
+    "/workspaces/{workspaceId}/Permission_Management/{memberId}": {
       "schema": { "$ref": "#/entities/WorkspaceMemberDoc" },
       "description": "團隊授權成員名單、角色與細部權限設定（依正規化 Email 鍵值儲存）"
     },
-    "/workspaces/{workspaceId}/cases/{caseId}": {
-      "schema": { "$ref": "#/entities/ProcurementCaseDoc" },
-      "description": "團隊共用政府採購案件（含建立者、指派承辦人與 22 節點明細）"
+    "/workspaces/{workspaceId}/Visual_Dashboard/{docId}": {
+      "schema": { "$ref": "#/entities/VisualDashboardDoc" },
+      "description": "總庫視覺化儀表板即時彙總指標（docId = summary）"
     },
-    "/workspaces/{workspaceId}/budgets/{budgetId}": {
+    "/workspaces/{workspaceId}/Budget_Master/{budgetId}": {
       "schema": { "$ref": "#/entities/BudgetItemDoc" },
-      "description": "團隊共用年度預算科目主檔"
+      "description": "年度預算科目主檔（上層關聯來源）"
     },
-    "/workspaces/{workspaceId}/caseHistory/{historyId}": {
+    "/workspaces/{workspaceId}/Case_Master/{caseId}": {
+      "schema": { "$ref": "#/entities/ProcurementCaseDoc" },
+      "description": "採購案件主檔（關聯 Budget_Master 與母案／後續擴充）"
+    },
+    "/workspaces/{workspaceId}/Case_Timeline/{timelineId}": {
+      "schema": { "$ref": "#/entities/CaseTimelineDoc" },
+      "description": "採購 22 個法定節點明細（關聯 Case_Master，完成狀態依 Google Drive 資料夾檔案檢核）"
+    },
+    "/workspaces/{workspaceId}/Payment_Reimbursement/{paymentId}": {
+      "schema": { "$ref": "#/entities/PaymentReimbursementDoc" },
+      "description": "履約分期計價與 15 日法定撥付核銷明細（關聯 Case_Master 與 Budget_Master）"
+    },
+    "/workspaces/{workspaceId}/Case_History/{historyId}": {
       "schema": { "$ref": "#/entities/CaseHistoryDoc" },
-      "description": "團隊共用採購案件刪除與異動稽核歷程"
+      "description": "採購案件新增、變更與刪除稽核歷程"
     },
     "/workspaces/{workspaceId}/presence/{presenceId}": {
       "schema": { "$ref": "#/entities/WorkspacePresenceDoc" },
       "description": "團隊授權成員即時在線與協作編輯狀態"
+    },
+    "/workspaces/{workspaceId}/meta/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMeta" },
+      "description": "舊版團隊工作區中繼設定（向下相容與自動遷移）"
+    },
+    "/workspaces/{workspaceId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMemberDoc" },
+      "description": "舊版團隊成員權限名單（向下相容與自動遷移）"
+    },
+    "/workspaces/{workspaceId}/cases/{caseId}": {
+      "schema": { "$ref": "#/entities/ProcurementCaseDoc" },
+      "description": "舊版團隊採購案件（向下相容與自動遷移）"
+    },
+    "/workspaces/{workspaceId}/budgets/{budgetId}": {
+      "schema": { "$ref": "#/entities/BudgetItemDoc" },
+      "description": "舊版團隊預算科目（向下相容與自動遷移）"
+    },
+    "/workspaces/{workspaceId}/caseHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/CaseHistoryDoc" },
+      "description": "舊版團隊案件異動歷程（向下相容與自動遷移）"
+    },
+    "/users/{userId}/meta/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMeta" },
+      "description": "使用者個人雲端工作區中繼資料（向下相容）"
+    },
+    "/users/{userId}/cases/{caseId}": {
+      "schema": { "$ref": "#/entities/ProcurementCaseDoc" },
+      "description": "使用者個人名下採購案件（向下相容）"
+    },
+    "/users/{userId}/budgets/{budgetId}": {
+      "schema": { "$ref": "#/entities/BudgetItemDoc" },
+      "description": "使用者個人名下年度預算科目（向下相容）"
+    },
+    "/users/{userId}/caseHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/CaseHistoryDoc" },
+      "description": "使用者個人名下案件異動歷程（向下相容）"
     }
   }
 }

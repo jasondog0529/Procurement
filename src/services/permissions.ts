@@ -10,6 +10,28 @@ import { ProcurementCase } from '../types/procurement';
 export const TEAM_WORKSPACE_ID = 'tfd_telecom_main';
 export const BOOTSTRAP_ADMIN_EMAIL = 'jasondog83@gmail.com';
 
+/** 對應 Google Sheet 6 總庫分頁與權限中心之 Firestore 集合命名 */
+export const TEAM_COLLECTIONS = {
+  META: 'Workspace_Meta',
+  MEMBERS: 'Permission_Management',
+  DASHBOARD: 'Visual_Dashboard',
+  BUDGETS: 'Budget_Master',
+  CASES: 'Case_Master',
+  TIMELINE: 'Case_Timeline',
+  PAYMENTS: 'Payment_Reimbursement',
+  HISTORY: 'Case_History',
+  PRESENCE: 'presence'
+} as const;
+
+/** 舊版團隊工作區集合命名（用於無痛自動遷移與向下相容讀取） */
+export const LEGACY_TEAM_COLLECTIONS = {
+  META: 'meta',
+  MEMBERS: 'members',
+  BUDGETS: 'budgets',
+  CASES: 'cases',
+  HISTORY: 'caseHistory'
+} as const;
+
 export type TeamRole = 'admin' | 'handler' | 'accountant' | 'viewer';
 
 export interface RolePermissions {
@@ -78,12 +100,12 @@ export const ROLE_PRESET_MAP: Record<TeamRole, RolePresetMeta> = {
     role: 'handler',
     label: '採購承辦人員',
     shortLabel: '承辦人',
-    description: '可新增採購案（綁定預算科目）、編輯自己承辦案件、操作 22 節點與 Drive 檔案檢核及登記履約分期；預設不可刪除案件或異動核定預算主檔。',
+    description: '可讀取團隊最新總控庫、新增採購案、協作編輯全股採購案件、操作 22 節點與 Drive 檔案檢核、登記履約分期並同步個人雲端鏡像；預設不可刪除案件或異動核定預算主檔。',
     badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-200',
     permissions: {
       canCreateCase: true,
       canEditOwnCases: true,
-      canEditAllCases: false,
+      canEditAllCases: true,
       canDeleteCase: false,
       canManageBudgets: false,
       canManageBilling: true,
@@ -262,6 +284,10 @@ export function resolveWorkspaceAccess(
   const mergedPerms: RolePermissions = {
     ...preset,
     ...(member.permissions || {}),
+    canEditAllCases:
+      member.role === 'handler'
+        ? true
+        : Boolean(member.permissions?.canEditAllCases ?? preset.canEditAllCases),
     canManagePermissions: member.role === 'admin'
   };
 
@@ -310,4 +336,10 @@ export function canUserEditBilling(
     return true;
   }
   return isCaseOwnerOrAssignee(access, caseItem);
+}
+
+export function canUserAssignHandler(access: WorkspaceAccessState): boolean {
+  if (access.status === 'local') return true;
+  if (access.status !== 'authorized') return false;
+  return access.role === 'admin' || access.permissions.canEditAllCases;
 }

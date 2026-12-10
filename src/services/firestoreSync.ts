@@ -1,17 +1,23 @@
 /**
  * @file src/services/firestoreSync.ts
- * @description Cloud Firestore 團隊共用工作區暨 RBAC 跨裝置即時自動同步引擎。
+ * @description Cloud Firestore 團隊共用工作區暨 RBAC 跨裝置即時自動同步引擎（對齊 Google Sheet 總庫六分頁關聯架構）。
  * 路徑結構（/workspaces/tfd_telecom_main/...）：
- * - meta/workspace（工作區初始化狀態、Google Sheet 連結與同步時間）
- * - members/{memberId}（團隊授權成員、角色預設與細部權限設定）
- * - cases/{caseId}（採購案件主檔暨 22 節點、承辦人歸屬與分期明細）
- * - budgets/{budgetId}（年度預算科目）
- * - caseHistory/{historyId}（刪除與異動稽核歷程）
+ * - Workspace_Meta/workspace（工作區初始化狀態、Google Sheet 連結、共用 Drive 根目錄與唯一年度資料夾映射）
+ * - Permission_Management/{memberId}（團隊授權成員、角色預設與細部權限設定）
+ * - Visual_Dashboard/summary（總庫視覺化儀表板即時彙總指標）
+ * - Budget_Master/{budgetId}（上層年度預算科目主檔暨即時動支／核銷彙算）
+ * - Case_Master/{caseId}（採購案件主檔、母案／後續擴充關聯、承辦人歸屬）
+ * - Case_Timeline/{timelineId}（22 個法定節點明細，完成日與檔案驗證嚴格依 Google Drive 階段資料夾為準）
+ * - Payment_Reimbursement/{paymentId}（履約分期計價與 15 日法定撥付核銷明細）
+ * - Case_History/{historyId}（案件新增、變更與刪除稽核歷程）
+ * - presence/{uid}（團隊協作即時在線狀態）
+ * 並向下相容舊版 /workspaces/tfd_telecom_main/{meta,members,cases,budgets,caseHistory} 與 /users/{uid}/... 自動遷移。
  */
 import { User } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   DocumentData,
   DocumentReference,
@@ -32,10 +38,22 @@ import { auth, db } from './firebaseAuth';
 import {
   BudgetItem,
   CaseHistoryEntry,
-  ProcurementCase
+  PerformancePaymentInstallment,
+  ProcurementCase,
+  TimelineNode,
+  VisualDashboardSummary
 } from '../types/procurement';
 import {
+  clearAllPendingCloudChanges,
+  clearPendingDeletedBudgetIds,
+  clearPendingDeletedCaseIds,
+  clearPendingDirtyBudgetIds,
   clearPendingDirtyCaseIds,
+  CloudSyncMode,
+  loadCloudSyncMode,
+  loadPendingDeletedBudgetIds,
+  loadPendingDeletedCaseIds,
+  loadPendingDirtyBudgetIds,
   loadPendingDirtyCaseIds,
   RepositorySnapshot
 } from './repository/DataRepository';
@@ -46,17 +64,118 @@ import {
   cloneRolePermissions,
   createBootstrapAdminMember,
   emailToMemberDocId,
+  LEGACY_TEAM_COLLECTIONS,
   normalizeEmail,
   resolveWorkspaceAccess,
   RolePermissions,
+  TEAM_COLLECTIONS,
   TEAM_WORKSPACE_ID,
   TeamRole,
   WorkspaceAccessState,
   WorkspaceMember
 } from './permissions';
-import { getInitialProcurementCases } from './procurementDefaults';
-import { getInitialBudgetItems } from './budgetDefaults';
+import { get116StarterProcurementCases, getInitialProcurementCases } from './procurementDefaults';
+import {
+  computeVisualDashboardSummary,
+  get116FireTelcomBudgetItems,
+  getInitialBudgetItems
+} from './budgetDefaults';
+import {
+  areYearFolderMapsEqual,
+  buildCaseTimelineUpdatePayload,
+  buildPaymentReimbursementUpdatePayload,
+  buildTeamBudgetRollupPayload,
+  buildTeamBudgetUpdatePayload,
+  buildTeamCaseUpdatePayload,
+  clampString,
+  computeBudgetFingerprint,
+  computeCaseFingerprint,
+  docDataToPaymentInstallment,
+  docDataToTimelineNode,
+  ExistingCloudBudgetMeta,
+  ExistingCloudCaseMeta,
+  ExistingCloudChildMeta,
+  extractBudgetCloudMeta,
+  extractCaseCloudMeta,
+  extractChildCloudMeta,
+  isFirestoreTimestamp,
+  isPermissionDeniedError,
+  makeNormalizedChildDocId,
+  parseTimestampMs,
+  sanitizeDocId,
+  sanitizeSharedYearFolderIds,
+  serializeCaseTimelineNodeForFirestore,
+  serializePaymentReimbursementForFirestore,
+  serializeTeamBudgetForFirestore,
+  serializeTeamCaseChecked,
+  serializeTeamCaseForFirestore,
+  serializeTeamHistoryForFirestore,
+  serializeTeamMemberForFirestore,
+  serializeVisualDashboardForFirestore,
+  stitchCasesFromNormalizedMaps,
+  stripFirestoreSystemFields,
+  stripUndefinedDeep,
+  TEAM_BUDGET_ALLOWED_KEYS,
+  TEAM_CASE_ALLOWED_KEYS,
+  TEAM_HISTORY_ALLOWED_KEYS,
+  TEAM_MEMBER_ALLOWED_KEYS,
+  TEAM_META_ALLOWED_KEYS,
+  TEAM_PAYMENT_ALLOWED_KEYS,
+  TEAM_TIMELINE_ALLOWED_KEYS,
+  TEAM_WORKSPACE_ROOT_ALLOWED_KEYS,
+  validateSerializedCaseTimelinePayload,
+  validateSerializedPaymentReimbursementPayload,
+  validateSerializedTeamBudgetPayload,
+  validateSerializedTeamCasePayload,
+  validateSerializedTeamHistoryPayload,
+  validateSerializedTeamMemberPayload,
+  validateSerializedTeamMetaPayload,
+  validateSerializedVisualDashboardPayload,
+  validateSerializedWorkspaceRootPayload
+} from './firestoreSerializers';
 import firebaseConfig from '../../firebase-applet-config.json';
+
+export {
+  buildCaseTimelineUpdatePayload,
+  buildPaymentReimbursementUpdatePayload,
+  buildTeamBudgetRollupPayload,
+  buildTeamBudgetUpdatePayload,
+  buildTeamCaseUpdatePayload,
+  computeBudgetFingerprint,
+  computeCaseFingerprint,
+  extractBudgetCloudMeta,
+  extractCaseCloudMeta,
+  extractChildCloudMeta,
+  isPermissionDeniedError,
+  makeNormalizedChildDocId,
+  parseTimestampMs,
+  sanitizeDocId,
+  sanitizeSharedYearFolderIds,
+  serializeCaseTimelineNodeForFirestore,
+  serializePaymentReimbursementForFirestore,
+  serializeTeamBudgetForFirestore,
+  serializeTeamCaseForFirestore,
+  serializeTeamHistoryForFirestore,
+  serializeTeamMemberForFirestore,
+  serializeVisualDashboardForFirestore,
+  stitchCasesFromNormalizedMaps,
+  TEAM_BUDGET_ALLOWED_KEYS,
+  TEAM_CASE_ALLOWED_KEYS,
+  TEAM_HISTORY_ALLOWED_KEYS,
+  TEAM_MEMBER_ALLOWED_KEYS,
+  TEAM_META_ALLOWED_KEYS,
+  TEAM_WORKSPACE_ROOT_ALLOWED_KEYS,
+  validateSerializedCaseTimelinePayload,
+  validateSerializedPaymentReimbursementPayload,
+  validateSerializedTeamBudgetPayload,
+  validateSerializedTeamCasePayload,
+  validateSerializedTeamHistoryPayload,
+  validateSerializedTeamMemberPayload,
+  validateSerializedTeamMetaPayload,
+  validateSerializedVisualDashboardPayload,
+  validateSerializedWorkspaceRootPayload
+};
+export type { ExistingCloudBudgetMeta, ExistingCloudCaseMeta, ExistingCloudChildMeta };
 
 export enum OperationType {
   CREATE = 'create',
@@ -110,438 +229,219 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export function getFirestoreDatabaseId(): string {
+  return firebaseConfig.firestoreDatabaseId || '(default)';
+}
+
+export function getFirestoreDatabaseConsoleUrl(): string {
+  return `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${getFirestoreDatabaseId()}/data`;
+}
+
 export function getQuotaUpgradeUrl(): string {
-  return `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+  return `${getFirestoreDatabaseConsoleUrl()}?openUpgradeDialog=true`;
 }
 
-export function sanitizeDocId(id: string): string {
-  const cleaned = String(id || 'doc')
-    .replace(/[^a-zA-Z0-9_\-]/g, '_')
-    .slice(0, 128);
-  return cleaned || 'doc';
-}
-
-function clampString(value: unknown, maxLen: number, fallback = ''): string {
-  if (typeof value !== 'string') return fallback;
-  return value.slice(0, maxLen);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object') return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function isFirestoreTimestamp(value: unknown): boolean {
-  return Boolean(
-    value &&
-      typeof value === 'object' &&
-      (typeof (value as { toMillis?: unknown }).toMillis === 'function' ||
-        typeof (value as { seconds?: unknown }).seconds === 'number')
+function computeTimelineChildFingerprint(caseItem: ProcurementCase, node: TimelineNode): string {
+  return JSON.stringify(
+    stripUndefinedDeep({
+      caseNumber: clampString(caseItem.caseNumber, 100).trim(),
+      caseName: clampString(caseItem.caseName, 300).trim(),
+      ...node
+    })
   );
 }
 
-export function parseTimestampMs(iso?: string): number {
-  if (!iso || typeof iso !== 'string') return 0;
-  const parsed = Date.parse(iso);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function stripUndefinedDeep<T>(value: T): T {
-  if (typeof value === 'number' && !Number.isFinite(value)) {
-    return undefined as unknown as T;
-  }
-  if (Array.isArray(value)) {
-    return value
-      .filter(
-        (item) =>
-          item !== undefined &&
-          item !== null &&
-          !(typeof item === 'number' && !Number.isFinite(item))
-      )
-      .map((item) => stripUndefinedDeep(item)) as unknown as T;
-  }
-  if (isPlainObject(value)) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (v !== undefined && v !== null && !(typeof v === 'number' && !Number.isFinite(v))) {
-        const cleaned = stripUndefinedDeep(v);
-        if (cleaned !== undefined && cleaned !== null) {
-          out[k] = cleaned;
-        }
-      }
-    }
-    return out as T;
-  }
-  return value;
-}
-
-function serializeTeamMemberForFirestore(
-  member: WorkspaceMember,
-  existingServerCreatedAt?: unknown
-): Record<string, unknown> {
-  const email = normalizeEmail(member.email);
-  const docId = emailToMemberDocId(email);
-  const validRoles: TeamRole[] = ['admin', 'handler', 'accountant', 'viewer'];
-  const role: TeamRole = validRoles.includes(member.role) ? member.role : 'handler';
-  const preset = cloneRolePermissions(role);
-
-  const permissions: RolePermissions = {
-    canCreateCase: Boolean(member.permissions?.canCreateCase ?? preset.canCreateCase),
-    canEditOwnCases: Boolean(member.permissions?.canEditOwnCases ?? preset.canEditOwnCases),
-    canEditAllCases: Boolean(member.permissions?.canEditAllCases ?? preset.canEditAllCases),
-    canDeleteCase: Boolean(member.permissions?.canDeleteCase ?? preset.canDeleteCase),
-    canManageBudgets: Boolean(member.permissions?.canManageBudgets ?? preset.canManageBudgets),
-    canManageBilling: Boolean(member.permissions?.canManageBilling ?? preset.canManageBilling),
-    canExportWorkspace: Boolean(member.permissions?.canExportWorkspace ?? preset.canExportWorkspace),
-    canManagePermissions: role === 'admin'
-  };
-
-  const raw: Record<string, unknown> = {
-    id: docId,
-    workspaceId: TEAM_WORKSPACE_ID,
-    email: clampString(email, 200),
-    displayName: clampString(member.displayName, 120) || email.split('@')[0] || '採購同仁',
-    title: member.title ? clampString(member.title, 120) : undefined,
-    role,
-    status: member.status === 'disabled' ? 'disabled' : 'active',
-    permissions,
-    addedByEmail: member.addedByEmail ? clampString(normalizeEmail(member.addedByEmail), 200) : undefined,
-    createdAt: clampString(member.createdAt, 60).trim() || new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    serverCreatedAt: isFirestoreTimestamp(existingServerCreatedAt)
-      ? existingServerCreatedAt
-      : serverTimestamp(),
-    serverUpdatedAt: serverTimestamp()
-  };
-
-  return stripUndefinedDeep(raw);
-}
-
-export function isPermissionDeniedError(err: unknown): boolean {
-  const code = String((err as { code?: unknown })?.code || '').toLowerCase();
-  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
-  return (
-    code === 'permission-denied' ||
-    msg.includes('permission-denied') ||
-    msg.includes('missing or insufficient permissions')
+function computePaymentChildFingerprint(
+  caseItem: ProcurementCase,
+  inst: PerformancePaymentInstallment,
+  resolvedBudgetCode?: string
+): string {
+  return JSON.stringify(
+    stripUndefinedDeep({
+      fiscalYear: Math.round(Number(caseItem.fiscalYear) || 116),
+      caseNumber: clampString(caseItem.caseNumber, 100).trim(),
+      caseName: clampString(caseItem.caseName, 300).trim(),
+      budgetItemId: caseItem.budgetItemId || '',
+      budgetCode: (resolvedBudgetCode ?? caseItem.budgetCode) || '',
+      paymentFrequency: caseItem.paymentFrequency || 'once',
+      ...inst
+    })
   );
 }
 
-export function serializeTeamCaseForFirestore(
-  c: ProcurementCase,
-  fallbackUser: User,
-  existingServerCreatedAt?: unknown,
-  existingCreator?: {
-    createdByUid?: string;
-    createdByEmail?: string;
-    assignedToEmail?: string;
-  }
-): Record<string, unknown> {
-  const docId = sanitizeDocId(c.id);
-  const validCategories = ['勞務', '財物', '工程'];
-  const validStages = [
-    'stage_1_prep',
-    'stage_2_tender',
-    'stage_3_award',
-    'stage_4_execution',
-    'stage_5_acceptance'
-  ];
-  const validFreq = ['once', 'monthly', 'quarterly', 'semiannual', 'milestone'];
-
-  const fallbackEmail = normalizeEmail(fallbackUser.email) || BOOTSTRAP_ADMIN_EMAIL;
-  const existingUid =
-    typeof existingCreator?.createdByUid === 'string' && existingCreator.createdByUid.trim()
-      ? existingCreator.createdByUid.trim()
-      : undefined;
-  const existingEmail =
-    typeof existingCreator?.createdByEmail === 'string' && existingCreator.createdByEmail.trim()
-      ? existingCreator.createdByEmail.trim()
-      : undefined;
-  const createdByUid =
-    clampString(existingUid || c.createdByUid || fallbackUser.uid, 128).trim() ||
-    clampString(fallbackUser.uid, 128);
-  const createdByEmail =
-    clampString(
-      existingEmail || normalizeEmail(c.createdByEmail) || fallbackEmail,
-      200
-    ).trim() || fallbackEmail;
-  const createdByName = c.createdByName ? clampString(c.createdByName, 120).trim() : undefined;
-  const normalizedAssignedEmail = c.assignedToEmail
-    ? clampString(normalizeEmail(c.assignedToEmail), 200)
-    : undefined;
-  const preservedAssignedEmail =
-    normalizedAssignedEmail &&
-    existingCreator?.assignedToEmail &&
-    normalizeEmail(existingCreator.assignedToEmail) === normalizedAssignedEmail
-      ? clampString(existingCreator.assignedToEmail, 200)
-      : normalizedAssignedEmail;
-
-  const raw: Record<string, unknown> = {
-    id: docId,
-    workspaceId: TEAM_WORKSPACE_ID,
-    caseNumber: clampString(c.caseNumber, 100).trim() || docId.slice(0, 100),
-    caseName: clampString(c.caseName, 300).trim() || '未命名採購案',
-    category: validCategories.includes(c.category) ? c.category : '勞務',
-    fiscalYear:
-      typeof c.fiscalYear === 'number' && Number.isFinite(c.fiscalYear)
-        ? Math.round(c.fiscalYear)
-        : undefined,
-    budgetItemId: c.budgetItemId ? clampString(c.budgetItemId, 128) : undefined,
-    budgetAmount:
-      typeof c.budgetAmount === 'number' && Number.isFinite(c.budgetAmount)
-        ? Math.max(0, c.budgetAmount)
-        : 0,
-    awardAmount:
-      typeof c.awardAmount === 'number' && Number.isFinite(c.awardAmount)
-        ? c.awardAmount
-        : undefined,
-    tenderMethod: clampString(c.tenderMethod, 200).trim() || '公開招標',
-    awardMethod: clampString(c.awardMethod, 200).trim() || '最低標',
-    noReservePrice: typeof c.noReservePrice === 'boolean' ? c.noReservePrice : undefined,
-    hasPreInspection: typeof c.hasPreInspection === 'boolean' ? c.hasPreInspection : undefined,
-    legalBasisArticle: c.legalBasisArticle
-      ? clampString(c.legalBasisArticle, 500)
-      : undefined,
-    contractorName: c.contractorName ? clampString(c.contractorName, 200) : undefined,
-    contractorContact: c.contractorContact ? clampString(c.contractorContact, 200) : undefined,
-    contractorEmail: c.contractorEmail ? clampString(c.contractorEmail, 200) : undefined,
-    contractStartDate: c.contractStartDate ? clampString(c.contractStartDate, 40) : undefined,
-    contractEndDate: c.contractEndDate ? clampString(c.contractEndDate, 40) : undefined,
-    paymentFrequency:
-      c.paymentFrequency && validFreq.includes(c.paymentFrequency)
-        ? c.paymentFrequency
-        : undefined,
-    installments: Array.isArray(c.installments)
-      ? c.installments.filter(isPlainObject).slice(0, 120)
-      : undefined,
-    driveRootFolderId: c.driveRootFolderId ? clampString(c.driveRootFolderId, 200) : undefined,
-    driveRootFolderUrl: c.driveRootFolderUrl
-      ? clampString(c.driveRootFolderUrl, 1000)
-      : undefined,
-    spreadsheetId: c.spreadsheetId ? clampString(c.spreadsheetId, 200) : undefined,
-    spreadsheetUrl: c.spreadsheetUrl ? clampString(c.spreadsheetUrl, 1000) : undefined,
-    currentStageId: validStages.includes(c.currentStageId) ? c.currentStageId : 'stage_1_prep',
-    currentStageName: clampString(c.currentStageName, 100).trim() || '1. 準備/需求階段',
-    nextDeadlineNode: c.nextDeadlineNode ? clampString(c.nextDeadlineNode, 200) : undefined,
-    nextDeadlineDate: c.nextDeadlineDate ? clampString(c.nextDeadlineDate, 40) : undefined,
-    daysRemaining:
-      typeof c.daysRemaining === 'number' && Number.isFinite(c.daysRemaining)
-        ? c.daysRemaining
-        : undefined,
-    progressPercentage:
-      typeof c.progressPercentage === 'number' && Number.isFinite(c.progressPercentage)
-        ? Math.min(100, Math.max(0, c.progressPercentage))
-        : 0,
-    nodes: Array.isArray(c.nodes) ? c.nodes.filter(isPlainObject).slice(0, 30) : [],
-    createdAt: clampString(c.createdAt, 60).trim() || new Date().toISOString().slice(0, 10),
-    updatedAt: clampString(c.updatedAt, 60).trim() || new Date().toISOString(),
-    tags: Array.isArray(c.tags)
-      ? c.tags.filter((t) => typeof t === 'string').slice(0, 20)
-      : undefined,
-    memo: c.memo ? clampString(c.memo, 4000) : undefined,
-    hasFollowOnExpansion:
-      typeof c.hasFollowOnExpansion === 'boolean'
-        ? c.hasFollowOnExpansion
-        : typeof c.followOnExpansion?.enabled === 'boolean'
-          ? c.followOnExpansion.enabled
-          : undefined,
-    followOnExpansion: c.followOnExpansion
-      ? {
-          enabled: Boolean(c.followOnExpansion.enabled),
-          status: ['planned', 'in_progress', 'completed', 'waived'].includes(
-            c.followOnExpansion.status
-          )
-            ? c.followOnExpansion.status
-            : 'planned',
-          expansionNumber: c.followOnExpansion.expansionNumber
-            ? clampString(c.followOnExpansion.expansionNumber, 120)
-            : undefined,
-          statutoryBasis:
-            clampString(c.followOnExpansion.statutoryBasis, 300) ||
-            '政府採購法第22條第1項第7款',
-          maxExpansionAmount:
-            typeof c.followOnExpansion.maxExpansionAmount === 'number' &&
-            Number.isFinite(c.followOnExpansion.maxExpansionAmount)
-              ? Math.max(0, c.followOnExpansion.maxExpansionAmount)
-              : undefined,
-          expansionAmount:
-            typeof c.followOnExpansion.expansionAmount === 'number' &&
-            Number.isFinite(c.followOnExpansion.expansionAmount)
-              ? Math.max(0, c.followOnExpansion.expansionAmount)
-              : undefined,
-          expansionPeriodStart: c.followOnExpansion.expansionPeriodStart
-            ? clampString(c.followOnExpansion.expansionPeriodStart, 40)
-            : undefined,
-          expansionPeriodEnd: c.followOnExpansion.expansionPeriodEnd
-            ? clampString(c.followOnExpansion.expansionPeriodEnd, 40)
-            : undefined,
-          notes: c.followOnExpansion.notes
-            ? clampString(c.followOnExpansion.notes, 2000)
-            : undefined,
-          milestones: Array.isArray(c.followOnExpansion.milestones)
-            ? c.followOnExpansion.milestones.slice(0, 20).map((m, idx) => ({
-                id: clampString(m.id, 60) || `fe-${idx + 1}`,
-                code: clampString(m.code, 20) || `FE-${idx + 1}`,
-                name: clampString(m.name, 120) || '擴充節點',
-                description: m.description ? clampString(m.description, 400) : undefined,
-                isEnabled: typeof m.isEnabled === 'boolean' ? m.isEnabled : undefined,
-                status: m.status ? clampString(m.status, 30) : undefined,
-                targetDate: clampString(m.targetDate, 40),
-                actualDate: m.actualDate ? clampString(m.actualDate, 40) : undefined,
-                notes: m.notes ? clampString(m.notes, 400) : undefined
-              }))
-            : []
-        }
-      : undefined,
-    isCarryover: typeof c.isCarryover === 'boolean' ? c.isCarryover : undefined,
-    sourceFiscalYear:
-      typeof c.sourceFiscalYear === 'number' && Number.isFinite(c.sourceFiscalYear)
-        ? Math.round(c.sourceFiscalYear)
-        : undefined,
-    parentCaseId: c.parentCaseId ? clampString(c.parentCaseId, 128) : undefined,
-    parentCaseNumber: c.parentCaseNumber ? clampString(c.parentCaseNumber, 100) : undefined,
-    createdByUid,
-    createdByEmail,
-    createdByName: createdByName ? clampString(createdByName, 120) : undefined,
-    assignedToEmail: preservedAssignedEmail || undefined,
-    assignedToName: c.assignedToName ? clampString(c.assignedToName, 120) : undefined,
-    serverCreatedAt: isFirestoreTimestamp(existingServerCreatedAt)
-      ? existingServerCreatedAt
-      : serverTimestamp(),
-    serverUpdatedAt: serverTimestamp()
-  };
-
-  return stripUndefinedDeep(raw);
+function computeDashboardFingerprint(summary: VisualDashboardSummary): string {
+  const { updatedAt: _u, ...rest } = summary;
+  return JSON.stringify(stripUndefinedDeep(rest));
 }
 
-function serializeTeamBudgetForFirestore(
-  b: BudgetItem,
-  existingServerCreatedAt?: unknown
-): Record<string, unknown> {
-  const docId = sanitizeDocId(b.id);
-  const rawYear = Number(b.fiscalYear) || 116;
-  const fiscalYear = Math.min(250, Math.max(90, Math.round(rawYear)));
-
-  const raw: Record<string, unknown> = {
-    id: docId,
-    workspaceId: TEAM_WORKSPACE_ID,
-    fiscalYear,
-    budgetCode: clampString(b.budgetCode, 100) || docId,
-    subjectName: clampString(b.subjectName, 300) || '未命名預算項目',
-    accountType: b.accountType === '資本門' ? '資本門' : '經常門',
-    budgetSource: clampString(b.budgetSource, 500) || clampString(b.subjectName, 300) || '未分類科目',
-    planPrefix: b.planPrefix ? clampString(b.planPrefix, 200) : undefined,
-    branchPlan: b.branchPlan ? clampString(b.branchPlan, 200) : undefined,
-    primaryCategory: b.primaryCategory ? clampString(b.primaryCategory, 200) : undefined,
-    secondaryCategory: b.secondaryCategory ? clampString(b.secondaryCategory, 200) : undefined,
-    unit: b.unit ? clampString(b.unit, 60) : undefined,
-    quantity:
-      typeof b.quantity === 'number' && Number.isFinite(b.quantity) ? b.quantity : undefined,
-    unitPrice:
-      typeof b.unitPrice === 'number' && Number.isFinite(b.unitPrice) ? b.unitPrice : undefined,
-    approvedAmount:
-      typeof b.approvedAmount === 'number' && Number.isFinite(b.approvedAmount)
-        ? Math.max(0, b.approvedAmount)
-        : 0,
-    adjustedAmount:
-      typeof b.adjustedAmount === 'number' && Number.isFinite(b.adjustedAmount)
-        ? b.adjustedAmount
-        : 0,
-    lastYearApproved:
-      typeof b.lastYearApproved === 'number' && Number.isFinite(b.lastYearApproved)
-        ? b.lastYearApproved
-        : undefined,
-    lastYearExecuted:
-      typeof b.lastYearExecuted === 'number' && Number.isFinite(b.lastYearExecuted)
-        ? b.lastYearExecuted
-        : undefined,
-    targetUtilizationRate:
-      typeof b.targetUtilizationRate === 'number' && Number.isFinite(b.targetUtilizationRate)
-        ? Math.min(100, Math.max(0, b.targetUtilizationRate))
-        : 95,
-    isRecurring: Boolean(b.isRecurring),
-    notes: b.notes ? clampString(b.notes, 2000) : undefined,
-    updatedAt: clampString(b.updatedAt, 60).trim() || new Date().toISOString(),
-    serverCreatedAt: isFirestoreTimestamp(existingServerCreatedAt)
-      ? existingServerCreatedAt
-      : serverTimestamp(),
-    serverUpdatedAt: serverTimestamp()
-  };
-
-  return stripUndefinedDeep(raw);
+function computeBudgetRollupFingerprint(b: BudgetItem, allCases: ProcurementCase[]): string {
+  const summary = computeBudgetSummarySnapshot(b, allCases);
+  return JSON.stringify(summary);
 }
 
-function serializeTeamHistoryForFirestore(h: CaseHistoryEntry): Record<string, unknown> {
-  const docId = sanitizeDocId(h.id);
-  const validActions = ['deleted', 'created', 'updated'];
-  const raw: Record<string, unknown> = {
-    id: docId,
-    workspaceId: TEAM_WORKSPACE_ID,
-    timestamp: clampString(h.timestamp, 60) || new Date().toISOString(),
-    rocDateTime: clampString(h.rocDateTime, 60) || new Date().toLocaleString('zh-TW'),
-    action: validActions.includes(h.action) ? h.action : 'deleted',
-    fiscalYear: Math.round(Number(h.fiscalYear) || 116),
-    budgetCode: clampString(h.budgetCode, 100) || '未綁定',
-    caseNumber: clampString(h.caseNumber, 100) || '-',
-    caseName: clampString(h.caseName, 300) || '-',
-    category: clampString(h.category, 40) || '勞務',
-    budgetAmount:
-      typeof h.budgetAmount === 'number' && Number.isFinite(h.budgetAmount)
-        ? h.budgetAmount
-        : 0,
-    awardAmount:
-      typeof h.awardAmount === 'number' && Number.isFinite(h.awardAmount)
-        ? h.awardAmount
-        : undefined,
-    reimbursedAmount:
-      typeof h.reimbursedAmount === 'number' && Number.isFinite(h.reimbursedAmount)
-        ? h.reimbursedAmount
-        : 0,
-    lastStageName: clampString(h.lastStageName, 100) || '-',
-    contractorName: h.contractorName ? clampString(h.contractorName, 200) : undefined,
-    driveCleanupStatus: clampString(h.driveCleanupStatus, 300) || '-',
-    operatorEmail: h.operatorEmail ? clampString(h.operatorEmail, 200) : undefined,
-    note: h.note ? clampString(h.note, 1000) : undefined,
-    serverCreatedAt: serverTimestamp()
-  };
-
-  return stripUndefinedDeep(raw);
-}
-
-function stripFirestoreSystemFields<T extends Record<string, any>>(
-  data: T
-): Omit<T, 'ownerUid' | 'workspaceId' | 'serverCreatedAt' | 'serverUpdatedAt'> {
-  const {
-    ownerUid: _o,
-    workspaceId: _w,
-    serverCreatedAt: _c,
-    serverUpdatedAt: _u,
-    ...rest
-  } = data;
+function computeBudgetSummarySnapshot(b: BudgetItem, allCases: ProcurementCase[]) {
+  const payload = buildTeamBudgetRollupPayload({ budgetItem: b, allCases });
+  const { serverUpdatedAt: _s, updatedAt: _u, ...rest } = payload;
   return rest;
 }
 
-/** 計算不包含動態時間戳記之業務指紋，避免遠端快照重算後產生無意義回寫迴圈 */
-export function computeCaseFingerprint(c: ProcurementCase): string {
-  const clone = { ...c };
-  delete (clone as any).updatedAt;
-  delete (clone as any).daysRemaining;
-  delete (clone as any).ownerUid;
-  delete (clone as any).workspaceId;
-  delete (clone as any).serverCreatedAt;
-  delete (clone as any).serverUpdatedAt;
-  return JSON.stringify(stripUndefinedDeep(clone));
+async function updateOrRepairTeamCaseDoc(params: {
+  ref: DocumentReference<DocumentData, DocumentData>;
+  caseItem: ProcurementCase;
+  fallbackUser: User;
+  existingMeta: ExistingCloudCaseMeta;
+  access: WorkspaceAccessState;
+  resolvedBudgetCode?: string;
+}): Promise<ExistingCloudCaseMeta> {
+  const { ref, caseItem, fallbackUser, existingMeta, access, resolvedBudgetCode } = params;
+  const isAdmin = access.role === 'admin';
+  const built = buildTeamCaseUpdatePayload({
+    caseItem,
+    fallbackUser,
+    existingMeta,
+    access,
+    resolvedBudgetCode
+  });
+  try {
+    await updateDoc(ref, built.payload);
+    return built.nextMeta;
+  } catch (err) {
+    if (!isAdmin || !isPermissionDeniedError(err)) {
+      throw err;
+    }
+    const docId = sanitizeDocId(caseItem.id);
+    const repaired = serializeTeamCaseChecked(
+      { ...caseItem, id: docId },
+      fallbackUser,
+      undefined,
+      {
+        createdByUid: existingMeta.createdByUid,
+        createdByEmail: existingMeta.createdByEmail,
+        assignedToEmail: caseItem.assignedToEmail
+      },
+      resolvedBudgetCode,
+      'Case_Master repair'
+    );
+    await setDoc(ref, repaired);
+    return {
+      hasValidServerCreatedAt: true,
+      createdByUid: typeof repaired.createdByUid === 'string' ? repaired.createdByUid : undefined,
+      createdByEmail:
+        typeof repaired.createdByEmail === 'string' ? repaired.createdByEmail : undefined,
+      assignedToEmail:
+        typeof repaired.assignedToEmail === 'string' ? repaired.assignedToEmail : undefined,
+      budgetCode: typeof repaired.budgetCode === 'string' ? repaired.budgetCode : undefined,
+      id: docId,
+      workspaceId: TEAM_WORKSPACE_ID,
+      keys: Object.keys(repaired)
+    };
+  }
 }
 
-export function computeBudgetFingerprint(b: BudgetItem): string {
-  const clone = { ...b };
-  delete (clone as any).updatedAt;
-  delete (clone as any).ownerUid;
-  delete (clone as any).workspaceId;
-  delete (clone as any).serverCreatedAt;
-  delete (clone as any).serverUpdatedAt;
-  return JSON.stringify(stripUndefinedDeep(clone));
+async function updateOrRepairTeamBudgetDoc(params: {
+  ref: DocumentReference<DocumentData, DocumentData>;
+  budgetItem: BudgetItem;
+  allCases?: ProcurementCase[];
+  existingMeta: ExistingCloudBudgetMeta;
+  isAdmin: boolean;
+}): Promise<ExistingCloudBudgetMeta> {
+  const { ref, budgetItem, allCases, existingMeta, isAdmin } = params;
+  const built = buildTeamBudgetUpdatePayload({
+    budgetItem,
+    allCases,
+    existingMeta,
+    isAdmin
+  });
+  try {
+    await updateDoc(ref, built.payload);
+    return built.nextMeta;
+  } catch (err) {
+    if (!isAdmin || !isPermissionDeniedError(err)) {
+      throw err;
+    }
+    const docId = sanitizeDocId(budgetItem.id);
+    const repaired = serializeTeamBudgetForFirestore({ ...budgetItem, id: docId }, allCases);
+    await setDoc(ref, repaired);
+    return {
+      hasValidServerCreatedAt: true,
+      id: docId,
+      workspaceId: TEAM_WORKSPACE_ID,
+      keys: Object.keys(repaired)
+    };
+  }
+}
+
+async function updateOrRepairCaseTimelineDoc(params: {
+  ref: DocumentReference<DocumentData, DocumentData>;
+  caseItem: ProcurementCase;
+  node: TimelineNode;
+  existingMeta: ExistingCloudChildMeta;
+  isAdmin: boolean;
+}): Promise<ExistingCloudChildMeta> {
+  const { ref, caseItem, node, existingMeta, isAdmin } = params;
+  const built = buildCaseTimelineUpdatePayload({
+    caseItem,
+    node,
+    existingMeta,
+    isAdmin
+  });
+  try {
+    await updateDoc(ref, built.payload);
+    return built.nextMeta;
+  } catch (err) {
+    if (!isAdmin || !isPermissionDeniedError(err)) {
+      throw err;
+    }
+    const repaired = serializeCaseTimelineNodeForFirestore(caseItem, node);
+    await setDoc(ref, repaired);
+    return {
+      hasValidServerCreatedAt: true,
+      id: String(repaired.id),
+      workspaceId: TEAM_WORKSPACE_ID,
+      caseId: String(repaired.caseId),
+      code: String(repaired.code),
+      keys: Object.keys(repaired)
+    };
+  }
+}
+
+async function updateOrRepairPaymentReimbursementDoc(params: {
+  ref: DocumentReference<DocumentData, DocumentData>;
+  caseItem: ProcurementCase;
+  installment: PerformancePaymentInstallment;
+  resolvedBudgetCode?: string;
+  existingMeta: ExistingCloudChildMeta;
+  isAdmin: boolean;
+}): Promise<ExistingCloudChildMeta> {
+  const { ref, caseItem, installment, resolvedBudgetCode, existingMeta, isAdmin } = params;
+  const built = buildPaymentReimbursementUpdatePayload({
+    caseItem,
+    installment,
+    resolvedBudgetCode,
+    existingMeta,
+    isAdmin
+  });
+  try {
+    await updateDoc(ref, built.payload);
+    return built.nextMeta;
+  } catch (err) {
+    if (!isAdmin || !isPermissionDeniedError(err)) {
+      throw err;
+    }
+    const repaired = serializePaymentReimbursementForFirestore(
+      caseItem,
+      installment,
+      resolvedBudgetCode
+    );
+    await setDoc(ref, repaired);
+    return {
+      hasValidServerCreatedAt: true,
+      id: String(repaired.id),
+      workspaceId: TEAM_WORKSPACE_ID,
+      caseId: String(repaired.caseId),
+      keys: Object.keys(repaired)
+    };
+  }
 }
 
 export interface CloudSyncDiagnostics {
@@ -613,12 +513,29 @@ export interface SyncConsentItem {
   summary: string;
 }
 
+export interface SkippedPermissionItem {
+  kind:
+    | 'case_create'
+    | 'case_edit'
+    | 'case_delete'
+    | 'budget_create'
+    | 'budget_edit'
+    | 'budget_delete'
+    | 'history_create'
+    | 'meta_update';
+  id: string;
+  path: string;
+  label: string;
+  reason: string;
+}
+
 export interface FirestoreWorkspaceSyncSession {
   pushDiff: (snapshot: RepositorySnapshot) => Promise<{
     uploadedCases: number;
     uploadedBudgets: number;
     error?: string;
     isPermissionBlocked?: boolean;
+    skippedPermissionItems?: SkippedPermissionItem[];
   }>;
   forceSyncNow: (snapshot: RepositorySnapshot) => Promise<{
     uploadedCases: number;
@@ -626,10 +543,16 @@ export interface FirestoreWorkspaceSyncSession {
     cloudCases: number;
     cloudBudgets: number;
     error?: string;
+    skippedPermissionItems?: SkippedPermissionItem[];
   }>;
   discardLocalAndPullFromCloud: () => Promise<{
     cloudCases: number;
     cloudBudgets: number;
+    cases?: ProcurementCase[];
+    budgets?: BudgetItem[];
+    sheetUrl?: string;
+    sharedDriveRootFolderId?: string;
+    sharedDriveOwnerEmail?: string;
     error?: string;
   }>;
   commitApprovedLocalCases: (
@@ -641,6 +564,7 @@ export interface FirestoreWorkspaceSyncSession {
     error?: string;
   }>;
   updatePresence: (activity: WorkspacePresenceActivity) => Promise<void>;
+  getCloudCaseCount: () => number;
   dispose: () => void;
 }
 
@@ -648,6 +572,7 @@ export interface TeamWorkspaceDriveConfig {
   sharedDriveRootFolderId: string;
   sharedDriveRootFolderUrl: string;
   sharedDriveOwnerEmail: string;
+  sharedYearFolderIds?: Record<string, string>;
 }
 
 export interface WorkspaceMetaPayload {
@@ -656,6 +581,7 @@ export interface WorkspaceMetaPayload {
   sharedDriveRootFolderId?: string;
   sharedDriveRootFolderUrl?: string;
   sharedDriveOwnerEmail?: string;
+  sharedYearFolderIds?: Record<string, string>;
 }
 
 export interface CloudSyncCallbacks {
@@ -668,6 +594,7 @@ export interface CloudSyncCallbacks {
     budgetsCount: number;
     mergedLocalCases?: number;
     pendingConsentCount?: number;
+    skippedPermissionItems?: SkippedPermissionItem[];
   }) => void;
   onSyncConsentRequired?: (items: SyncConsentItem[]) => void;
   onCasesSnapshot: (cases: ProcurementCase[]) => void;
@@ -683,23 +610,26 @@ let cachedStarterBudgetIds: Set<string> | null = null;
 
 export function getStarterCaseIdSet(): Set<string> {
   if (!cachedStarterCaseIds) {
-    cachedStarterCaseIds = new Set(getInitialProcurementCases().map((c) => sanitizeDocId(c.id)));
+    cachedStarterCaseIds = new Set(
+      [...getInitialProcurementCases(), ...get116StarterProcurementCases()].map((c) =>
+        sanitizeDocId(c.id)
+      )
+    );
   }
   return cachedStarterCaseIds;
 }
 
 export function getStarterBudgetIdSet(): Set<string> {
   if (!cachedStarterBudgetIds) {
-    cachedStarterBudgetIds = new Set(getInitialBudgetItems().map((b) => sanitizeDocId(b.id)));
+    cachedStarterBudgetIds = new Set(
+      [...getInitialBudgetItems(), ...get116FireTelcomBudgetItems()].map((b) =>
+        sanitizeDocId(b.id)
+      )
+    );
   }
   return cachedStarterBudgetIds;
 }
 
-/**
- * 連線至既有團隊工作區時，比對雲端與本機／舊版個人空間資料：
- * 保留雲端既有清單為準，但若本機或舊空間含有「使用者自建的非範本採購案／預算（且不在已刪除歷程中）」，
- * 則自動向上合併至 Firestore，避免切換裝置或發布版 PWA 時遺失自建案件。
- */
 export function reconcileWorkspaceSnapshots(params: {
   cloudCases: ProcurementCase[];
   cloudBudgets: BudgetItem[];
@@ -709,6 +639,10 @@ export function reconcileWorkspaceSnapshots(params: {
   canCreateCase: boolean;
   canManageBudgets: boolean;
   pendingDirtyCaseIds?: Set<string>;
+  pendingDeletedCaseIds?: Set<string>;
+  pendingDirtyBudgetIds?: Set<string>;
+  pendingDeletedBudgetIds?: Set<string>;
+  syncMode?: CloudSyncMode;
   accessState?: WorkspaceAccessState;
   starterCaseIds?: Set<string>;
   starterBudgetIds?: Set<string>;
@@ -717,10 +651,15 @@ export function reconcileWorkspaceSnapshots(params: {
   mergedBudgets: BudgetItem[];
   casesToUpload: ProcurementCase[];
   budgetsToUpload: BudgetItem[];
+  skippedPermissionItems: SkippedPermissionItem[];
 } {
   const starterCases = params.starterCaseIds ?? getStarterCaseIdSet();
   const starterBudgets = params.starterBudgetIds ?? getStarterBudgetIdSet();
   const dirtyIds = params.pendingDirtyCaseIds;
+  const deletedCaseIds = params.pendingDeletedCaseIds;
+  const dirtyBudgetIds = params.pendingDirtyBudgetIds;
+  const deletedBudgetIds = params.pendingDeletedBudgetIds;
+  const isManualCommit = params.syncMode === 'manual_commit';
 
   const deletedKeys = new Set(
     params.cloudHistory
@@ -733,25 +672,45 @@ export function reconcileWorkspaceSnapshots(params: {
   const cloudBudgetIdSet = new Set(params.cloudBudgets.map((b) => sanitizeDocId(b.id)));
 
   const mergedCaseMap = new Map<string, ProcurementCase>(cloudCaseMap);
+  if (deletedCaseIds && deletedCaseIds.size > 0) {
+    deletedCaseIds.forEach((delId) => mergedCaseMap.delete(delId));
+  }
   const casesToUpload: ProcurementCase[] = [];
   const queuedUploadIds = new Set<string>();
+  const skippedPermissionItems: SkippedPermissionItem[] = [];
+  const seenSkippedIds = new Set<string>();
+  const wsCasePrefix = `workspaces/${TEAM_WORKSPACE_ID}/${TEAM_COLLECTIONS.CASES}`;
+  const wsBudgetPrefix = `workspaces/${TEAM_WORKSPACE_ID}/${TEAM_COLLECTIONS.BUDGETS}`;
 
-  // 1. 優先檢查本機尚未同步至雲端的既有案件編修（例如離線/重整前指派承辦人或推進階段），避免登入時被舊雲端版本覆寫
   if (dirtyIds && dirtyIds.size > 0) {
     for (const c of params.localSnapshot.cases || []) {
       const docId = sanitizeDocId(c.id);
+      if (deletedCaseIds?.has(docId)) continue;
       if (!cloudCaseIdSet.has(docId)) continue;
       if (!dirtyIds.has(docId) && !dirtyIds.has(c.id)) continue;
 
       const cloudTarget = cloudCaseMap.get(docId) || c;
+      const normalized: ProcurementCase = { ...c, id: docId };
+      if (computeCaseFingerprint(normalized) === computeCaseFingerprint(cloudTarget)) {
+        continue;
+      }
+
       const canEditDirty = params.accessState
         ? canUserEditCase(params.accessState, cloudTarget) ||
           canUserEditBilling(params.accessState, cloudTarget)
         : params.canCreateCase;
-      if (!canEditDirty) continue;
-
-      const normalized: ProcurementCase = { ...c, id: docId };
-      if (computeCaseFingerprint(normalized) === computeCaseFingerprint(cloudTarget)) {
+      if (!canEditDirty) {
+        if (!seenSkippedIds.has(`case_edit::${docId}`)) {
+          seenSkippedIds.add(`case_edit::${docId}`);
+          skippedPermissionItems.push({
+            kind: 'case_edit',
+            id: docId,
+            path: `${wsCasePrefix}/${docId}`,
+            label: `${c.caseNumber} ${c.caseName}`,
+            reason:
+              '目前登入帳號無此案件的編輯權限（須為管理員、具協作編輯全股案件權限，或為該案建立者／被指派承辦人）'
+          });
+        }
         continue;
       }
 
@@ -761,61 +720,165 @@ export function reconcileWorkspaceSnapshots(params: {
     }
   }
 
-  // 2. 檢查本機或舊個人空間尚未建立至團隊雲端的新案件
-  if (params.canCreateCase) {
-    const candidateCases = [
-      ...(params.legacySnapshot?.cases || []),
-      ...(params.localSnapshot.cases || [])
-    ];
-    for (const c of candidateCases) {
-      const docId = sanitizeDocId(c.id);
-      if (cloudCaseIdSet.has(docId) || queuedUploadIds.has(docId)) continue;
-      if (deletedKeys.has(`${c.caseNumber}::${c.caseName}`)) continue;
-      const isStarter = starterCases.has(docId) || starterCases.has(c.id);
-      if (isStarter && params.cloudCases.length > 0) continue;
-
-      cloudCaseIdSet.add(docId);
-      queuedUploadIds.add(docId);
-      const normalized = { ...c, id: docId };
-      casesToUpload.push(normalized);
-      mergedCaseMap.set(docId, normalized);
+  const legacyCaseIdSet = new Set(
+    (params.legacySnapshot?.cases || []).map((c) => sanitizeDocId(c.id))
+  );
+  const candidateCases = [
+    ...(params.legacySnapshot?.cases || []),
+    ...(params.localSnapshot.cases || [])
+  ];
+  for (const c of candidateCases) {
+    const docId = sanitizeDocId(c.id);
+    if (cloudCaseIdSet.has(docId) || queuedUploadIds.has(docId)) continue;
+    if (deletedCaseIds?.has(docId)) continue;
+    if (deletedKeys.has(`${c.caseNumber}::${c.caseName}`)) continue;
+    const isStarter = starterCases.has(docId) || starterCases.has(c.id);
+    if (isStarter && !dirtyIds?.has(docId) && !dirtyIds?.has(c.id)) continue;
+    if (
+      isManualCommit &&
+      params.cloudCases.length > 0 &&
+      dirtyIds !== undefined &&
+      !dirtyIds.has(docId) &&
+      !dirtyIds.has(c.id) &&
+      !legacyCaseIdSet.has(docId)
+    ) {
+      continue;
     }
+    const canCollaborateAll = Boolean(
+      params.accessState?.role === 'admin' ||
+        params.accessState?.role === 'handler' ||
+        params.accessState?.permissions?.canEditAllCases
+    );
+    if (params.accessState && !canCollaborateAll) {
+      const currentActorEmail = normalizeEmail(params.accessState.currentEmail);
+      const explicitCreatorEmail = normalizeEmail(c.createdByEmail);
+      const explicitAssigneeEmail = normalizeEmail(c.assignedToEmail);
+      const belongsToOtherMember =
+        Boolean(explicitCreatorEmail || explicitAssigneeEmail) &&
+        explicitCreatorEmail !== currentActorEmail &&
+        explicitAssigneeEmail !== currentActorEmail;
+      if (belongsToOtherMember) {
+        continue;
+      }
+    }
+
+    if (!params.canCreateCase) {
+      if (dirtyIds?.has(docId) || dirtyIds?.has(c.id)) {
+        if (!seenSkippedIds.has(`case_create::${docId}`)) {
+          seenSkippedIds.add(`case_create::${docId}`);
+          skippedPermissionItems.push({
+            kind: 'case_create',
+            id: docId,
+            path: `${wsCasePrefix}/${docId}`,
+            label: `${c.caseNumber} ${c.caseName}`,
+            reason: '目前登入帳號無「新增採購案（canCreateCase）」權限'
+          });
+        }
+      }
+      continue;
+    }
+
+    cloudCaseIdSet.add(docId);
+    queuedUploadIds.add(docId);
+    const normalized = { ...c, id: docId };
+    casesToUpload.push(normalized);
+    mergedCaseMap.set(docId, normalized);
   }
 
   const mergedCases: ProcurementCase[] = Array.from(mergedCaseMap.values());
 
-  const mergedBudgets: BudgetItem[] = [...params.cloudBudgets];
+  const mergedBudgetMap = new Map<string, BudgetItem>(
+    params.cloudBudgets
+      .filter((b) => !deletedBudgetIds?.has(sanitizeDocId(b.id)))
+      .map((b) => [sanitizeDocId(b.id), b])
+  );
   const budgetsToUpload: BudgetItem[] = [];
+  const legacyBudgetIdSet = new Set(
+    (params.legacySnapshot?.budgets || []).map((b) => sanitizeDocId(b.id))
+  );
 
-  if (params.canManageBudgets) {
-    const candidateBudgets = [
-      ...(params.legacySnapshot?.budgets || []),
-      ...(params.localSnapshot.budgets || [])
-    ];
-    for (const b of candidateBudgets) {
+  if (dirtyBudgetIds && dirtyBudgetIds.size > 0) {
+    for (const b of params.localSnapshot.budgets || []) {
       const docId = sanitizeDocId(b.id);
-      if (cloudBudgetIdSet.has(docId)) continue;
-      const isStarter = starterBudgets.has(docId) || starterBudgets.has(b.id);
-      if (isStarter && params.cloudBudgets.length > 0) continue;
-
-      cloudBudgetIdSet.add(docId);
+      if (deletedBudgetIds?.has(docId)) continue;
+      if (!cloudBudgetIdSet.has(docId)) continue;
+      if (!dirtyBudgetIds.has(docId) && !dirtyBudgetIds.has(b.id)) continue;
+      const cloudTarget = mergedBudgetMap.get(docId);
       const normalized = { ...b, id: docId };
+      if (cloudTarget && computeBudgetFingerprint(normalized) === computeBudgetFingerprint(cloudTarget)) {
+        continue;
+      }
+      if (!params.canManageBudgets) {
+        if (!seenSkippedIds.has(`budget_edit::${docId}`)) {
+          seenSkippedIds.add(`budget_edit::${docId}`);
+          skippedPermissionItems.push({
+            kind: 'budget_edit',
+            id: docId,
+            path: `${wsBudgetPrefix}/${docId}`,
+            label: `${b.budgetCode} ${b.subjectName}`,
+            reason: '目前登入帳號無「預算科目管理（canManageBudgets）」權限'
+          });
+        }
+        continue;
+      }
       budgetsToUpload.push(normalized);
-      mergedBudgets.push(normalized);
+      mergedBudgetMap.set(docId, normalized);
     }
   }
+
+  const candidateBudgets = [
+    ...(params.legacySnapshot?.budgets || []),
+    ...(params.localSnapshot.budgets || [])
+  ];
+  for (const b of candidateBudgets) {
+    const docId = sanitizeDocId(b.id);
+    if (cloudBudgetIdSet.has(docId) || deletedBudgetIds?.has(docId)) continue;
+    const isStarter = starterBudgets.has(docId) || starterBudgets.has(b.id);
+    if (isStarter && !dirtyBudgetIds?.has(docId) && !dirtyBudgetIds?.has(b.id)) continue;
+    if (
+      isManualCommit &&
+      params.cloudBudgets.length > 0 &&
+      dirtyBudgetIds !== undefined &&
+      !dirtyBudgetIds.has(docId) &&
+      !dirtyBudgetIds.has(b.id) &&
+      !legacyBudgetIdSet.has(docId)
+    ) {
+      continue;
+    }
+
+    if (!params.canManageBudgets) {
+      if (dirtyBudgetIds?.has(docId) || dirtyBudgetIds?.has(b.id)) {
+        if (!seenSkippedIds.has(`budget_create::${docId}`)) {
+          seenSkippedIds.add(`budget_create::${docId}`);
+          skippedPermissionItems.push({
+            kind: 'budget_create',
+            id: docId,
+            path: `${wsBudgetPrefix}/${docId}`,
+            label: `${b.budgetCode} ${b.subjectName}`,
+            reason: '目前登入帳號無「預算科目管理（canManageBudgets）」權限'
+          });
+        }
+      }
+      continue;
+    }
+
+    cloudBudgetIdSet.add(docId);
+    const normalized = { ...b, id: docId };
+    budgetsToUpload.push(normalized);
+    mergedBudgetMap.set(docId, normalized);
+  }
+
+  const mergedBudgets: BudgetItem[] = Array.from(mergedBudgetMap.values());
 
   return {
     mergedCases,
     mergedBudgets,
     casesToUpload,
-    budgetsToUpload
+    budgetsToUpload,
+    skippedPermissionItems
   };
 }
 
-/**
- * 依 updatedAt 最新時間戳記比對兩份採購案／預算資料，確保載入 Drive JSON 或離線備份時不會以舊版資料覆蓋雲端最新進度。
- */
 export function reconcileByLatestTimestamp(
   currentCases: ProcurementCase[],
   incomingCases: ProcurementCase[],
@@ -932,16 +995,8 @@ export function buildSyncConsentItems(params: {
   });
 }
 
-async function commitOperationsInChunks(
-  operations: Array<(batch: ReturnType<typeof writeBatch>) => void>
-) {
-  const CHUNK_SIZE = 420;
-  for (let i = 0; i < operations.length; i += CHUNK_SIZE) {
-    const batch = writeBatch(db);
-    operations.slice(i, i + CHUNK_SIZE).forEach((fn) => fn(batch));
-    await batch.commit();
-  }
-}
+// Note: Firestore WriteBatches evaluate security rules across every write in the batch;
+// small bounded per-tier chunks inside commitWriteOpsWithIsolation keep rule doc-accesses strictly < 20.
 
 async function getDocServerFirst<AppModelType = DocumentData, DbModelType extends DocumentData = DocumentData>(
   ref: DocumentReference<AppModelType, DbModelType>
@@ -983,9 +1038,6 @@ async function getDocsServerFirst<AppModelType = DocumentData, DbModelType exten
   }
 }
 
-/**
- * 若舊版曾存過個人空間（/users/{uid}），於管理員首次啟用團隊共用工作區時自動匯入，確保資料無縫銜接
- */
 async function loadLegacyUserSnapshotIfAny(uid: string): Promise<RepositorySnapshot | null> {
   try {
     const legacyMetaSnap = await getDoc(doc(db, 'users', uid, 'meta', 'workspace'));
@@ -1023,12 +1075,6 @@ async function loadLegacyUserSnapshotIfAny(uid: string): Promise<RepositorySnaps
   }
 }
 
-/**
- * 登入 Google 後自動啟動團隊共用工作區 + RBAC 雲端雙向同步：
- * 1. 解析目前帳號在 /workspaces/tfd_telecom_main/members/{memberKey} 之角色與細部權限。
- * 2. 管理員首次登入時自動建立團隊工作區基準（優先沿用既有資料並註冊自身為系統管理員）。
- * 3. 已授權同仁／承辦人員登入後自動即時同步全股最新案件與預算，並依角色權限限制異動範圍。
- */
 export async function startFirestoreWorkspaceSync(
   user: User,
   getLocalSnapshot: () => RepositorySnapshot,
@@ -1038,19 +1084,39 @@ export async function startFirestoreWorkspaceSync(
   const memberKey = emailToMemberDocId(userEmail);
   let disposed = false;
 
-  const caseCreatedAtMap = new Map<string, unknown>();
   const caseCreatorMap = new Map<
     string,
     { createdByUid?: string; createdByEmail?: string; assignedToEmail?: string }
   >();
-  const budgetCreatedAtMap = new Map<string, unknown>();
+  const caseCloudMetaMap = new Map<string, ExistingCloudCaseMeta>();
+  const budgetCloudMetaMap = new Map<string, ExistingCloudBudgetMeta>();
+  const timelineCloudMetaMap = new Map<string, ExistingCloudChildMeta>();
+  const paymentCloudMetaMap = new Map<string, ExistingCloudChildMeta>();
+
   const cloudCaseFingerprints = new Map<string, string>();
   const cloudBudgetFingerprints = new Map<string, string>();
+  const cloudBudgetRollupFingerprints = new Map<string, string>();
+  const cloudTimelineFingerprints = new Map<string, string>();
+  const cloudPaymentFingerprints = new Map<string, string>();
   const cloudHistoryIds = new Set<string>();
+  const knownLocalHistoryIdsAtHydration = new Set<string>();
+
+  const cloudMasterCaseMap = new Map<string, ProcurementCase>();
+  const cloudTimelineByCaseMap = new Map<string, Map<string, TimelineNode>>();
+  const cloudTimelineDocIdsByCase = new Map<string, Set<string>>();
+  const cloudPaymentsByCaseMap = new Map<string, Map<string, PerformancePaymentInstallment>>();
+  const cloudPaymentDocIdsByCase = new Map<string, Set<string>>();
+  const cloudBudgetsMap = new Map<string, BudgetItem>();
+
+  let dashboardMeta: { hasValidServerCreatedAt: boolean; serverCreatedAt?: unknown } = {
+    hasValidServerCreatedAt: false
+  };
+  let cloudDashboardFingerprint = '';
+
   const blockedPermissionOps = new Map<string, string>();
+  const ignoredNonCriticalPaths = new Set<string>();
   let lastNotifiedErrorKey = '';
   let lastNotifiedErrorAt = 0;
-  let metaCreatedAt: unknown = null;
   let cloudMetaSnapshot: WorkspaceMetaPayload = {
     sheetUrl: '',
     lastDriveSyncAt: '',
@@ -1066,6 +1132,8 @@ export async function startFirestoreWorkspaceSync(
   let unsubs: Array<() => void> = [];
   let pushQueue: Promise<unknown> = Promise.resolve();
   const inFlightDirtyCaseIds = new Set<string>();
+  let stitchEmitTimer: ReturnType<typeof setTimeout> | null = null;
+
   let diagnostics: CloudSyncDiagnostics = {
     status: 'connecting',
     workspaceId: TEAM_WORKSPACE_ID,
@@ -1111,13 +1179,30 @@ export async function startFirestoreWorkspaceSync(
   };
 
   interface SyncWriteOp {
-    kind: 'case' | 'budget' | 'history' | 'meta' | 'delete_case' | 'delete_budget';
+    kind:
+      | 'meta_root'
+      | 'meta'
+      | 'member'
+      | 'budget'
+      | 'case'
+      | 'timeline'
+      | 'payment'
+      | 'delete_timeline'
+      | 'delete_payment'
+      | 'delete_case'
+      | 'delete_budget'
+      | 'budget_rollup'
+      | 'dashboard'
+      | 'history';
     id: string;
     path: string;
     opType: OperationType;
     dirtyCaseId?: string;
+    parentCaseId?: string;
     committedFp?: string;
+    committedEffectiveFp?: string;
     opFingerprint?: string;
+    nonCritical?: boolean;
     apply: (batch: ReturnType<typeof writeBatch>) => void;
     fallbackRetry?: () => Promise<boolean>;
     onSuccess: () => void;
@@ -1128,97 +1213,211 @@ export async function startFirestoreWorkspaceSync(
   ): Promise<{
     succeededOps: SyncWriteOp[];
     failedOps: Array<{ op: SyncWriteOp; error: unknown }>;
+    secondaryFailures: Array<{ op: SyncWriteOp; error: unknown }>;
   }> => {
     if (ops.length === 0) {
-      return { succeededOps: [], failedOps: [] };
+      return { succeededOps: [], failedOps: [], secondaryFailures: [] };
     }
 
-    try {
-      await commitOperationsInChunks(ops.map((o) => o.apply));
-      ops.forEach((o) => {
-        blockedPermissionOps.delete(o.path);
-        o.onSuccess();
+    // 嚴格遵守上下層相依順序，且每批限制安全規則文件存取次數 (< 20 doc accesses/batch)：
+    // 1. Root/Meta/Member/Budget (<=10)
+    // 2. Case_Master (<=5，確保先落庫或獨立提交後子集合 existsAfter/getAfter 必通過)
+    // 3. Case_Timeline & Payment_Reimbursement (<=4，避免單批觸及規則 20 次讀取上限)
+    // 4. Delete Timeline/Payment (<=5) -> Delete Case/Budget (<=5)
+    // 5. Rollups / Visual_Dashboard / History (<=5)
+    const tiers: Array<{ kinds: SyncWriteOp['kind'][]; chunkSize: number }> = [
+      { kinds: ['meta_root', 'meta', 'member', 'budget'], chunkSize: 10 },
+      { kinds: ['case'], chunkSize: 5 },
+      { kinds: ['timeline', 'payment'], chunkSize: 2 },
+      { kinds: ['delete_timeline', 'delete_payment'], chunkSize: 5 },
+      { kinds: ['delete_case', 'delete_budget'], chunkSize: 5 },
+      { kinds: ['budget_rollup', 'dashboard', 'history'], chunkSize: 5 }
+    ];
+
+    const succeededOps: SyncWriteOp[] = [];
+    const failedOps: Array<{ op: SyncWriteOp; error: unknown }> = [];
+    const secondaryFailures: Array<{ op: SyncWriteOp; error: unknown }> = [];
+    const failedParentCaseIds = new Set<string>();
+    const succeededParentCaseIds = new Set<string>();
+    const queuedParentCaseIds = new Set(
+      ops.filter((op) => op.kind === 'case').map((op) => sanitizeDocId(op.id))
+    );
+
+    const recordOpFailure = (op: SyncWriteOp, err: unknown) => {
+      if (op.nonCritical) {
+        if (isPermissionDeniedError(err)) {
+          ignoredNonCriticalPaths.add(op.path);
+        }
+        console.warn(`次要彙總更新已略過（不影響主檔儲存）[${op.path}]:`, err);
+        secondaryFailures.push({ op, error: err });
+      } else {
+        if (isPermissionDeniedError(err)) {
+          blockedPermissionOps.set(op.path, op.opFingerprint || op.committedFp || 'blocked');
+        }
+        if (op.kind === 'case') {
+          failedParentCaseIds.add(sanitizeDocId(op.id));
+        }
+        failedOps.push({ op, error: err });
+      }
+    };
+
+    for (const tier of tiers) {
+      if (disposed) break;
+      const tierOps = ops.filter((op) => {
+        if (!tier.kinds.includes(op.kind)) return false;
+        if ((op.kind === 'timeline' || op.kind === 'payment') && op.parentCaseId) {
+          const parentId = sanitizeDocId(op.parentCaseId);
+          const parentFailed = failedParentCaseIds.has(parentId);
+          const parentMissingEverywhere =
+            queuedParentCaseIds.has(parentId)
+              ? !succeededParentCaseIds.has(parentId)
+              : !caseCloudMetaMap.has(parentId) && !cloudMasterCaseMap.has(parentId);
+          if (parentFailed || parentMissingEverywhere) {
+            secondaryFailures.push({
+              op,
+              error: new Error(`母案（${parentId}）尚未成功寫入，已略過子節點寫入`)
+            });
+            return false;
+          }
+        }
+        return true;
       });
-      return { succeededOps: ops, failedOps: [] };
-    } catch {
-      // 若整批原子提交中有單一文件失敗（例如舊版欄位或重複歷程），改採逐筆隔離寫入，避免牽連其他有效案件編修
-      const priorityOrder: Record<SyncWriteOp['kind'], number> = {
-        case: 0,
-        budget: 1,
-        delete_case: 2,
-        delete_budget: 3,
-        history: 4,
-        meta: 5
-      };
-      const prioritized = [...ops].sort(
-        (a, b) => priorityOrder[a.kind] - priorityOrder[b.kind]
-      );
-
-      const succeededOps: SyncWriteOp[] = [];
-      const failedOps: Array<{ op: SyncWriteOp; error: unknown }> = [];
-
-      for (const op of prioritized) {
+      for (let i = 0; i < tierOps.length; i += tier.chunkSize) {
         if (disposed) break;
+        const chunk = tierOps.slice(i, i + tier.chunkSize);
         try {
-          const singleBatch = writeBatch(db);
-          op.apply(singleBatch);
-          await singleBatch.commit();
-          blockedPermissionOps.delete(op.path);
-          op.onSuccess();
-          succeededOps.push(op);
-        } catch (opErr) {
-          if (op.fallbackRetry) {
+          const batch = writeBatch(db);
+          chunk.forEach((op) => op.apply(batch));
+          await batch.commit();
+          chunk.forEach((op) => {
+            if (op.kind === 'case') succeededParentCaseIds.add(sanitizeDocId(op.id));
+            blockedPermissionOps.delete(op.path);
+            ignoredNonCriticalPaths.delete(op.path);
+            op.onSuccess();
+            succeededOps.push(op);
+          });
+        } catch {
+          // 該小批次失敗時逐筆隔離提交並嘗試 fallbackRetry（自動補救 legacy serverCreatedAt 等問題）
+          for (const op of chunk) {
+            if (disposed) break;
             try {
-              const recovered = await op.fallbackRetry();
-              if (recovered) {
-                blockedPermissionOps.delete(op.path);
-                op.onSuccess();
-                succeededOps.push(op);
-                continue;
+              const singleBatch = writeBatch(db);
+              op.apply(singleBatch);
+              await singleBatch.commit();
+              if (op.kind === 'case') succeededParentCaseIds.add(sanitizeDocId(op.id));
+              blockedPermissionOps.delete(op.path);
+              ignoredNonCriticalPaths.delete(op.path);
+              op.onSuccess();
+              succeededOps.push(op);
+            } catch (opErr) {
+              if (op.fallbackRetry) {
+                try {
+                  const recovered = await op.fallbackRetry();
+                  if (recovered) {
+                    if (op.kind === 'case') succeededParentCaseIds.add(sanitizeDocId(op.id));
+                    blockedPermissionOps.delete(op.path);
+                    ignoredNonCriticalPaths.delete(op.path);
+                    op.onSuccess();
+                    succeededOps.push(op);
+                    continue;
+                  }
+                } catch (retryErr) {
+                  recordOpFailure(op, retryErr);
+                  continue;
+                }
               }
-            } catch (retryErr) {
-              if (isPermissionDeniedError(retryErr)) {
-                blockedPermissionOps.set(
-                  op.path,
-                  op.opFingerprint || op.committedFp || 'blocked'
-                );
-              }
-              failedOps.push({ op, error: retryErr });
-              continue;
+              recordOpFailure(op, opErr);
             }
           }
-          if (isPermissionDeniedError(opErr)) {
-            blockedPermissionOps.set(
-              op.path,
-              op.opFingerprint || op.committedFp || 'blocked'
-            );
-          }
-          failedOps.push({ op, error: opErr });
         }
       }
-
-      if (failedOps.length > 0 && !disposed) {
-        const firstFailed = failedOps[0];
-        try {
-          notifyError(firstFailed.error, firstFailed.op.opType, firstFailed.op.path);
-        } catch {
-          // logged & notified
-        }
-      }
-
-      return { succeededOps, failedOps };
     }
+
+    if (failedOps.length > 0 && !disposed) {
+      const firstFailed = failedOps[0];
+      try {
+        notifyError(firstFailed.error, firstFailed.op.opType, firstFailed.op.path);
+      } catch {
+        // logged & notified
+      }
+    }
+
+    return { succeededOps, failedOps, secondaryFailures };
   };
 
+  // Sheet 分頁命名之主要團隊工作區集合
   const wsPrefix = `workspaces/${TEAM_WORKSPACE_ID}`;
-  const metaRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, 'meta', 'workspace');
-  const membersCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, 'members');
-  const myMemberRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, 'members', memberKey);
-  const casesCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, 'cases');
-  const budgetsCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, 'budgets');
-  const historyCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, 'caseHistory');
-  const presenceCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, 'presence');
-  const myPresenceRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, 'presence', sanitizeDocId(user.uid));
+  const workspaceRootRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID);
+  const metaRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.META, 'workspace');
+  const membersCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.MEMBERS);
+  const myMemberRef = doc(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    TEAM_COLLECTIONS.MEMBERS,
+    memberKey
+  );
+  const dashboardRef = doc(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    TEAM_COLLECTIONS.DASHBOARD,
+    'summary'
+  );
+  const budgetsCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.BUDGETS);
+  const casesCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.CASES);
+  const timelineCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.TIMELINE);
+  const paymentsCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.PAYMENTS);
+  const historyCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.HISTORY);
+  const presenceCol = collection(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.PRESENCE);
+  const myPresenceRef = doc(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    TEAM_COLLECTIONS.PRESENCE,
+    sanitizeDocId(user.uid)
+  );
+
+  // 舊版集合（僅供無痛遷移與向下相容讀取）
+  const legacyMetaRef = doc(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    LEGACY_TEAM_COLLECTIONS.META,
+    'workspace'
+  );
+  const legacyMembersCol = collection(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    LEGACY_TEAM_COLLECTIONS.MEMBERS
+  );
+  const legacyMyMemberRef = doc(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    LEGACY_TEAM_COLLECTIONS.MEMBERS,
+    memberKey
+  );
+  const legacyBudgetsCol = collection(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    LEGACY_TEAM_COLLECTIONS.BUDGETS
+  );
+  const legacyCasesCol = collection(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    LEGACY_TEAM_COLLECTIONS.CASES
+  );
+  const legacyHistoryCol = collection(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    LEGACY_TEAM_COLLECTIONS.HISTORY
+  );
+
   let latestPresenceActivity: WorkspacePresenceActivity = {
     currentTab: 'kanban',
     isEditing: false
@@ -1226,6 +1425,69 @@ export async function startFirestoreWorkspaceSync(
   let presenceTimer: ReturnType<typeof setInterval> | null = null;
   let presencePruneTimer: ReturnType<typeof setInterval> | null = null;
   let rawPresenceDocs: WorkspacePresence[] = [];
+
+  const getStitchedCloudCases = (): ProcurementCase[] =>
+    stitchCasesFromNormalizedMaps({
+      masterCaseMap: cloudMasterCaseMap,
+      timelineByCaseMap: cloudTimelineByCaseMap,
+      paymentsByCaseMap: cloudPaymentsByCaseMap,
+      budgetsMap: cloudBudgetsMap
+    });
+
+  const emitStitchedCasesRespectingPending = () => {
+    if (disposed) return;
+    const stitchedCases = getStitchedCloudCases();
+    emitDiagnostics({
+      cloudCasesCount: stitchedCases.length,
+      lastSuccessAt: new Date().toISOString()
+    });
+
+    const pendingDirtyIds = loadPendingDirtyCaseIds();
+    const pendingDeletedIds = loadPendingDeletedCaseIds();
+    if (
+      pendingDirtyIds.size > 0 ||
+      pendingDeletedIds.size > 0 ||
+      inFlightDirtyCaseIds.size > 0
+    ) {
+      const localById = new Map(
+        getLocalSnapshot().cases.map((c) => [sanitizeDocId(c.id), c])
+      );
+      const mergedNextMap = new Map<string, ProcurementCase>();
+      stitchedCases.forEach((c) => {
+        const docId = sanitizeDocId(c.id);
+        if (pendingDeletedIds.has(docId)) return;
+        if (
+          (pendingDirtyIds.has(docId) || inFlightDirtyCaseIds.has(docId)) &&
+          localById.has(docId)
+        ) {
+          mergedNextMap.set(docId, { ...localById.get(docId)!, id: docId });
+        } else {
+          mergedNextMap.set(docId, c);
+        }
+      });
+      localById.forEach((localCase, docId) => {
+        if (
+          !pendingDeletedIds.has(docId) &&
+          (pendingDirtyIds.has(docId) || inFlightDirtyCaseIds.has(docId)) &&
+          !mergedNextMap.has(docId)
+        ) {
+          mergedNextMap.set(docId, { ...localCase, id: docId });
+        }
+      });
+      callbacks.onCasesSnapshot(Array.from(mergedNextMap.values()));
+    } else {
+      callbacks.onCasesSnapshot(stitchedCases);
+    }
+  };
+
+  const scheduleEmitStitchedCases = () => {
+    if (disposed) return;
+    if (stitchEmitTimer) clearTimeout(stitchEmitTimer);
+    stitchEmitTimer = setTimeout(() => {
+      stitchEmitTimer = null;
+      emitStitchedCasesRespectingPending();
+    }, 60);
+  };
 
   const writePresenceInternal = async (activity: WorkspacePresenceActivity) => {
     latestPresenceActivity = activity;
@@ -1258,15 +1520,447 @@ export async function startFirestoreWorkspaceSync(
       await setDoc(myPresenceRef, payload);
     } catch (err) {
       try {
-        handleFirestoreError(err, OperationType.WRITE, `${wsPrefix}/presence/${uidId}`);
+        handleFirestoreError(err, OperationType.WRITE, `${wsPrefix}/${TEAM_COLLECTIONS.PRESENCE}/${uidId}`);
       } catch {
         // non-blocking presence heartbeat log
       }
     }
   };
 
+  /**
+   * 讀取並整合雲端正規化集合資料（Budget_Master, Case_Master, Case_Timeline, Payment_Reimbursement, Visual_Dashboard, Case_History）
+   */
+  const loadNormalizedWorkspaceState = async (includeHistory: boolean) => {
+    const [casesSnap, timelineSnap, paymentsSnap, budgetsSnap, dashboardSnap, historySnap] =
+      await Promise.all([
+        getDocsServerFirst(query(casesCol, where('workspaceId', '==', TEAM_WORKSPACE_ID))),
+        getDocsServerFirst(query(timelineCol, where('workspaceId', '==', TEAM_WORKSPACE_ID))),
+        getDocsServerFirst(query(paymentsCol, where('workspaceId', '==', TEAM_WORKSPACE_ID))),
+        getDocsServerFirst(query(budgetsCol, where('workspaceId', '==', TEAM_WORKSPACE_ID))),
+        getDocServerFirst(dashboardRef),
+        includeHistory
+          ? getDocsServerFirst(query(historyCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)))
+          : Promise.resolve(null)
+      ]);
+
+    cloudMasterCaseMap.clear();
+    cloudCaseFingerprints.clear();
+    caseCloudMetaMap.clear();
+    caseCreatorMap.clear();
+
+    cloudTimelineByCaseMap.clear();
+    cloudTimelineDocIdsByCase.clear();
+    cloudTimelineFingerprints.clear();
+    timelineCloudMetaMap.clear();
+
+    cloudPaymentsByCaseMap.clear();
+    cloudPaymentDocIdsByCase.clear();
+    cloudPaymentFingerprints.clear();
+    paymentCloudMetaMap.clear();
+
+    cloudBudgetsMap.clear();
+    cloudBudgetFingerprints.clear();
+    cloudBudgetRollupFingerprints.clear();
+    budgetCloudMetaMap.clear();
+
+    budgetsSnap.forEach((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const bMeta = extractBudgetCloudMeta(data);
+      budgetCloudMetaMap.set(d.id, bMeta);
+      const clean = {
+        ...(stripFirestoreSystemFields(data) as unknown as BudgetItem),
+        id: d.id
+      };
+      cloudBudgetsMap.set(d.id, clean);
+      cloudBudgetFingerprints.set(d.id, computeBudgetFingerprint(clean));
+    });
+
+    casesSnap.forEach((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const meta = extractCaseCloudMeta(data);
+      caseCloudMetaMap.set(d.id, meta);
+      caseCreatorMap.set(d.id, {
+        createdByUid: meta.createdByUid,
+        createdByEmail: meta.createdByEmail,
+        assignedToEmail: meta.assignedToEmail
+      });
+      const clean = {
+        ...(stripFirestoreSystemFields(data) as unknown as ProcurementCase),
+        id: d.id
+      };
+      cloudMasterCaseMap.set(d.id, clean);
+    });
+
+    timelineSnap.forEach((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const meta = extractChildCloudMeta(data);
+      timelineCloudMetaMap.set(d.id, meta);
+      const caseId = sanitizeDocId(String(data.caseId || ''));
+      if (!caseId) return;
+      const node = docDataToTimelineNode(data);
+      if (!cloudTimelineByCaseMap.has(caseId)) {
+        cloudTimelineByCaseMap.set(caseId, new Map());
+      }
+      cloudTimelineByCaseMap.get(caseId)!.set(node.code, node);
+      if (!cloudTimelineDocIdsByCase.has(caseId)) {
+        cloudTimelineDocIdsByCase.set(caseId, new Set());
+      }
+      cloudTimelineDocIdsByCase.get(caseId)!.add(d.id);
+    });
+
+    paymentsSnap.forEach((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const meta = extractChildCloudMeta(data);
+      paymentCloudMetaMap.set(d.id, meta);
+      const caseId = sanitizeDocId(String(data.caseId || ''));
+      if (!caseId) return;
+      const inst = docDataToPaymentInstallment(data);
+      if (!cloudPaymentsByCaseMap.has(caseId)) {
+        cloudPaymentsByCaseMap.set(caseId, new Map());
+      }
+      cloudPaymentsByCaseMap.get(caseId)!.set(inst.id, inst);
+      if (!cloudPaymentDocIdsByCase.has(caseId)) {
+        cloudPaymentDocIdsByCase.set(caseId, new Set());
+      }
+      cloudPaymentDocIdsByCase.get(caseId)!.add(d.id);
+    });
+
+    const stitchedCases = getStitchedCloudCases();
+    stitchedCases.forEach((c) => {
+      cloudCaseFingerprints.set(c.id, computeCaseFingerprint(c));
+      const budgetCode =
+        (c.budgetItemId ? cloudBudgetsMap.get(sanitizeDocId(c.budgetItemId))?.budgetCode : undefined) ||
+        c.budgetCode;
+      (c.nodes || []).forEach((n) => {
+        const tlId = makeNormalizedChildDocId(c.id, n.code);
+        if (timelineCloudMetaMap.has(tlId)) {
+          cloudTimelineFingerprints.set(tlId, computeTimelineChildFingerprint(c, n));
+        }
+      });
+      (c.installments || []).forEach((inst) => {
+        const payId = makeNormalizedChildDocId(c.id, inst.id);
+        if (paymentCloudMetaMap.has(payId)) {
+          cloudPaymentFingerprints.set(
+            payId,
+            computePaymentChildFingerprint(c, inst, budgetCode)
+          );
+        }
+      });
+    });
+
+    const initialBudgets = Array.from(cloudBudgetsMap.values());
+    initialBudgets.forEach((b) => {
+      cloudBudgetRollupFingerprints.set(b.id, computeBudgetRollupFingerprint(b, stitchedCases));
+    });
+
+    if (dashboardSnap.exists()) {
+      const dashData = dashboardSnap.data() as Record<string, unknown>;
+      dashboardMeta = {
+        hasValidServerCreatedAt: isFirestoreTimestamp(dashData.serverCreatedAt),
+        serverCreatedAt: isFirestoreTimestamp(dashData.serverCreatedAt)
+          ? dashData.serverCreatedAt
+          : undefined
+      };
+      cloudDashboardFingerprint = computeDashboardFingerprint(
+        stripFirestoreSystemFields(dashData) as unknown as VisualDashboardSummary
+      );
+    } else {
+      dashboardMeta = { hasValidServerCreatedAt: false };
+      cloudDashboardFingerprint = '';
+    }
+
+    const initialHistory: CaseHistoryEntry[] = [];
+    if (historySnap) {
+      cloudHistoryIds.clear();
+      historySnap.forEach((d) => {
+        cloudHistoryIds.add(d.id);
+        initialHistory.push(stripFirestoreSystemFields(d.data()) as CaseHistoryEntry);
+      });
+      initialHistory.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+    }
+
+    return {
+      initialCases: stitchedCases,
+      initialBudgets,
+      initialHistory,
+      dashboardExists: dashboardSnap.exists()
+    };
+  };
+
+  const buildWorkspaceRootPayload = (existingServerCreatedAt?: unknown): Record<string, unknown> =>
+    stripUndefinedDeep({
+      id: TEAM_WORKSPACE_ID,
+      workspaceId: TEAM_WORKSPACE_ID,
+      name: '臺北市政府消防局指揮中心電信股採購工作區',
+      schemaVersion: 2,
+      initialized: true,
+      serverCreatedAt: isFirestoreTimestamp(existingServerCreatedAt)
+        ? existingServerCreatedAt
+        : serverTimestamp(),
+      serverUpdatedAt: serverTimestamp()
+    });
+
+  const ensureWorkspaceRootOpIfAdminNeeded = async (ops: SyncWriteOp[]) => {
+    try {
+      const rootSnap = await getDocServerFirst(workspaceRootRef);
+      if (!rootSnap.exists()) {
+        const payload = buildWorkspaceRootPayload();
+        ops.push({
+          kind: 'meta_root',
+          id: TEAM_WORKSPACE_ID,
+          path: wsPrefix,
+          opType: OperationType.CREATE,
+          nonCritical: true,
+          apply: (batch) => batch.set(workspaceRootRef, payload),
+          fallbackRetry: async () => {
+            await setDoc(workspaceRootRef, buildWorkspaceRootPayload());
+            return true;
+          },
+          onSuccess: () => {}
+        });
+        return;
+      }
+      const d = rootSnap.data() as Record<string, unknown>;
+      if (
+        d.id !== TEAM_WORKSPACE_ID ||
+        d.workspaceId !== TEAM_WORKSPACE_ID ||
+        d.initialized !== true ||
+        !isFirestoreTimestamp(d.serverCreatedAt)
+      ) {
+        const payload = buildWorkspaceRootPayload(d.serverCreatedAt);
+        ops.push({
+          kind: 'meta_root',
+          id: TEAM_WORKSPACE_ID,
+          path: wsPrefix,
+          opType: OperationType.UPDATE,
+          nonCritical: true,
+          apply: (batch) => batch.update(workspaceRootRef, payload),
+          fallbackRetry: async () => {
+            await setDoc(workspaceRootRef, buildWorkspaceRootPayload());
+            return true;
+          },
+          onSuccess: () => {}
+        });
+      }
+    } catch {
+      // ignore if cannot read before migration
+    }
+  };
+
+  const loadLegacyCollectionsData = async (isAdmin: boolean) => {
+    const readWithAdminFallback = async (colRef: ReturnType<typeof collection>) => {
+      const filteredSnap = await getDocsServerFirst(
+        query(colRef, where('workspaceId', '==', TEAM_WORKSPACE_ID))
+      ).catch(() => null);
+      if (filteredSnap && !filteredSnap.empty) {
+        return filteredSnap;
+      }
+      if (!isAdmin) return filteredSnap;
+      return await getDocsServerFirst(colRef).catch(() => filteredSnap);
+    };
+
+    const [lMembersSnap, lCasesSnap, lBudgetsSnap, lHistorySnap] = await Promise.all([
+      isAdmin ? readWithAdminFallback(legacyMembersCol) : Promise.resolve(null),
+      readWithAdminFallback(legacyCasesCol),
+      readWithAdminFallback(legacyBudgetsCol),
+      isAdmin ? readWithAdminFallback(legacyHistoryCol) : Promise.resolve(null)
+    ]);
+
+    const legacyMembers: WorkspaceMember[] = [];
+    lMembersSnap?.forEach((d) => {
+      legacyMembers.push({
+        ...(stripFirestoreSystemFields(d.data()) as WorkspaceMember),
+        id: d.id
+      });
+    });
+    const legacyCases: ProcurementCase[] = [];
+    lCasesSnap?.forEach((d) => {
+      legacyCases.push({
+        ...(stripFirestoreSystemFields(d.data()) as ProcurementCase),
+        id: d.id
+      });
+    });
+    const legacyBudgets: BudgetItem[] = [];
+    lBudgetsSnap?.forEach((d) => {
+      legacyBudgets.push({
+        ...(stripFirestoreSystemFields(d.data()) as BudgetItem),
+        id: d.id
+      });
+    });
+    const legacyHistory: CaseHistoryEntry[] = [];
+    lHistorySnap?.forEach((d) => {
+      legacyHistory.push({
+        ...(stripFirestoreSystemFields(d.data()) as CaseHistoryEntry),
+        id: d.id
+      });
+    });
+
+    return { legacyMembers, legacyCases, legacyBudgets, legacyHistory };
+  };
+
+  const mergeMissingLegacyIntoNormalized = (params: {
+    baseCases: ProcurementCase[];
+    baseBudgets: BudgetItem[];
+    history: CaseHistoryEntry[];
+    legacyCases: ProcurementCase[];
+    legacyBudgets: BudgetItem[];
+    personalCases?: ProcurementCase[];
+    personalBudgets?: BudgetItem[];
+  }): {
+    mergedCases: ProcurementCase[];
+    mergedBudgets: BudgetItem[];
+    missingCases: ProcurementCase[];
+    missingBudgets: BudgetItem[];
+  } => {
+    const normNum = (v?: string) =>
+      String(v || '')
+        .trim()
+        .replace(/[－—–]/g, '-')
+        .replace(/\s+/g, '')
+        .toLowerCase();
+
+    const deletedCaseNumbers = new Set<string>();
+    const sortedHist = [...params.history].sort(
+      (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime()
+    );
+    const lastActionMap = new Map<string, CaseHistoryEntry['action']>();
+    for (const h of sortedHist) {
+      const k = normNum(h.caseNumber);
+      if (k) lastActionMap.set(k, h.action);
+    }
+    for (const [k, act] of lastActionMap.entries()) {
+      if (act === 'deleted') deletedCaseNumbers.add(k);
+    }
+
+    const seenBudgetIds = new Set(params.baseBudgets.map((b) => sanitizeDocId(b.id)));
+    const seenBudgetCodes = new Set(
+      params.baseBudgets.map((b) => `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`)
+    );
+    const missingBudgets: BudgetItem[] = [];
+    for (const b of [...params.legacyBudgets, ...(params.personalBudgets || [])]) {
+      const docId = sanitizeDocId(b.id);
+      const codeKey = `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`;
+      if (seenBudgetIds.has(docId) || (b.budgetCode && seenBudgetCodes.has(codeKey))) continue;
+      seenBudgetIds.add(docId);
+      if (b.budgetCode) seenBudgetCodes.add(codeKey);
+      missingBudgets.push({ ...b, id: docId });
+    }
+
+    const seenCaseIds = new Set(params.baseCases.map((c) => sanitizeDocId(c.id)));
+    const seenCaseNums = new Set(params.baseCases.map((c) => normNum(c.caseNumber)).filter(Boolean));
+    const missingCases: ProcurementCase[] = [];
+    for (const c of [...params.legacyCases, ...(params.personalCases || [])]) {
+      const docId = sanitizeDocId(c.id);
+      const numKey = normNum(c.caseNumber);
+      if (seenCaseIds.has(docId) || (numKey && seenCaseNums.has(numKey))) continue;
+      if (numKey && deletedCaseNumbers.has(numKey)) continue;
+      seenCaseIds.add(docId);
+      if (numKey) seenCaseNums.add(numKey);
+      missingCases.push({ ...c, id: docId });
+    }
+
+    return {
+      mergedCases: [...params.baseCases, ...missingCases],
+      mergedBudgets: [...params.baseBudgets, ...missingBudgets],
+      missingCases,
+      missingBudgets
+    };
+  };
+
+  /**
+   * 建置單一採購案（含 22 節點 Case_Timeline 與分期 Payment_Reimbursement）之初始寫入操作清單
+   * 注意：Case_Master 必須排在同案子文件之前，透過分層批次確保 existsAfter() 與規則讀取數限制通過
+   */
+  const enqueueSeedCaseWithChildrenOps = (
+    ops: SyncWriteOp[],
+    c: ProcurementCase,
+    budgetsById: Map<string, BudgetItem>,
+    ownerFallback: { createdByUid: string; createdByEmail: string; createdByName?: string }
+  ): ProcurementCase => {
+    const docId = sanitizeDocId(c.id);
+    const linkedBudget = c.budgetItemId
+      ? budgetsById.get(sanitizeDocId(c.budgetItemId))
+      : undefined;
+    const budgetCode = linkedBudget?.budgetCode || c.budgetCode;
+    const normalized: ProcurementCase = {
+      ...c,
+      id: docId,
+      budgetCode: c.budgetItemId ? budgetCode : undefined,
+      createdByUid: c.createdByUid || ownerFallback.createdByUid,
+      createdByEmail: normalizeEmail(c.createdByEmail) || ownerFallback.createdByEmail,
+      createdByName: c.createdByName || ownerFallback.createdByName
+    };
+    const serializedMaster = serializeTeamCaseChecked(
+      normalized,
+      user,
+      undefined,
+      undefined,
+      budgetCode,
+      'Case_Master seed'
+    );
+    ops.push({
+      kind: 'case',
+      id: docId,
+      path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+      opType: OperationType.WRITE,
+      apply: (batch) => batch.set(doc(casesCol, docId), serializedMaster),
+      fallbackRetry: async () => {
+        await setDoc(doc(casesCol, docId), serializedMaster);
+        return true;
+      },
+      onSuccess: () => {}
+    });
+
+    (normalized.nodes || []).forEach((node) => {
+      const serializedNode = serializeCaseTimelineNodeForFirestore(normalized, node);
+      const tlId = String(serializedNode.id);
+      ops.push({
+        kind: 'timeline',
+        id: tlId,
+        parentCaseId: docId,
+        path: `${wsPrefix}/${TEAM_COLLECTIONS.TIMELINE}/${tlId}`,
+        opType: OperationType.WRITE,
+        apply: (batch) => batch.set(doc(timelineCol, tlId), serializedNode),
+        fallbackRetry: async () => {
+          await setDoc(doc(timelineCol, tlId), serializedNode);
+          return true;
+        },
+        onSuccess: () => {}
+      });
+    });
+
+    (normalized.installments || []).forEach((inst) => {
+      const serializedPay = serializePaymentReimbursementForFirestore(
+        normalized,
+        inst,
+        budgetCode
+      );
+      const payId = String(serializedPay.id);
+      ops.push({
+        kind: 'payment',
+        id: payId,
+        parentCaseId: docId,
+        path: `${wsPrefix}/${TEAM_COLLECTIONS.PAYMENTS}/${payId}`,
+        opType: OperationType.WRITE,
+        apply: (batch) => batch.set(doc(paymentsCol, payId), serializedPay),
+        fallbackRetry: async () => {
+          await setDoc(doc(paymentsCol, payId), serializedPay);
+          return true;
+        },
+        onSuccess: () => {}
+      });
+    });
+
+    return normalized;
+  };
+
   const attachWorkspaceListeners = async (access: WorkspaceAccessState) => {
-    if (disposed || hasHydratedWorkspaceData || isHydratingWorkspaceData || access.status !== 'authorized') {
+    if (
+      disposed ||
+      hasHydratedWorkspaceData ||
+      isHydratingWorkspaceData ||
+      access.status !== 'authorized'
+    ) {
       return;
     }
     isHydratingWorkspaceData = true;
@@ -1280,122 +1974,245 @@ export async function startFirestoreWorkspaceSync(
       const metaSnap = await getDocServerFirst(metaRef);
       if (disposed) return;
 
-      if (!metaSnap.exists()) {
-        if (access.role !== 'admin') {
-          const msg = `團隊雲端工作區尚未完成初始化，請先請管理員（${BOOTSTRAP_ADMIN_EMAIL}）登入一次以建立基準資料。`;
-          emitDiagnostics({
-            status: 'error',
-            metaInitialized: false,
-            lastError: msg
-          });
-          callbacks.onSyncError(msg, false);
-          return;
+      let metaSeededForAdmin = false;
+      if (!metaSnap.exists() && access.role === 'admin') {
+        metaSeededForAdmin = true;
+        // 檢查是否存在舊版團隊集合（/workspaces/tfd_telecom_main/meta/workspace）待升級遷移
+        const legacyMetaSnap = await getDocServerFirst(legacyMetaRef).catch(() => null);
+        if (disposed) return;
+
+        // 管理員首次建立或自舊版團隊集合／個人集合自動遷移至 Sheet 分頁正規化架構
+        let seedMetaPayload: WorkspaceMetaPayload = {
+          sheetUrl: '',
+          lastDriveSyncAt: ''
+        };
+        let seedCases: ProcurementCase[] = [];
+        let seedBudgets: BudgetItem[] = [];
+        let seedHistory: CaseHistoryEntry[] = [];
+        let seedMembers: WorkspaceMember[] = [];
+
+        const legacyData = await loadLegacyCollectionsData(true);
+        if (legacyMetaSnap?.exists()) {
+          const lm = legacyMetaSnap.data() as Record<string, unknown>;
+          seedMetaPayload = {
+            sheetUrl: typeof lm.sheetUrl === 'string' ? lm.sheetUrl : '',
+            lastDriveSyncAt: typeof lm.lastDriveSyncAt === 'string' ? lm.lastDriveSyncAt : '',
+            sharedDriveRootFolderId:
+              typeof lm.sharedDriveRootFolderId === 'string' ? lm.sharedDriveRootFolderId : '',
+            sharedDriveRootFolderUrl:
+              typeof lm.sharedDriveRootFolderUrl === 'string' ? lm.sharedDriveRootFolderUrl : '',
+            sharedDriveOwnerEmail:
+              typeof lm.sharedDriveOwnerEmail === 'string' ? lm.sharedDriveOwnerEmail : '',
+            sharedYearFolderIds: sanitizeSharedYearFolderIds(lm.sharedYearFolderIds)
+          };
+        }
+        seedMembers = legacyData.legacyMembers;
+        seedCases = legacyData.legacyCases;
+        seedBudgets = legacyData.legacyBudgets;
+        seedHistory = legacyData.legacyHistory;
+
+        const localSeedSnap = getLocalSnapshot();
+        const legacyUser =
+          seedCases.length === 0 || seedBudgets.length === 0
+            ? await loadLegacyUserSnapshotIfAny(sanitizeDocId(user.uid))
+            : null;
+        const fallbackSource =
+          legacyUser && (legacyUser.cases.length > 0 || legacyUser.budgets.length > 0)
+            ? legacyUser
+            : localSeedSnap;
+
+        if (!seedMetaPayload.sheetUrl && fallbackSource.sheetUrl) {
+          seedMetaPayload.sheetUrl = fallbackSource.sheetUrl;
+        }
+        if (!seedMetaPayload.lastDriveSyncAt && fallbackSource.lastDriveSyncAt) {
+          seedMetaPayload.lastDriveSyncAt = fallbackSource.lastDriveSyncAt;
+        }
+        if (seedCases.length === 0) {
+          seedCases = fallbackSource.cases;
+        }
+        if (seedBudgets.length === 0) {
+          seedBudgets = fallbackSource.budgets;
+        }
+        if (seedHistory.length === 0) {
+          seedHistory = fallbackSource.caseHistory;
+        }
+        // 合併本機尚未寫入之有效採購案（排除已明確刪除案件）
+        const pendingDeletedSeedIds = loadPendingDeletedCaseIds();
+        const deletedSeedKeys = new Set(
+          seedHistory
+            .filter((h) => h.action === 'deleted')
+            .map((h) => `${h.caseNumber}::${h.caseName}`)
+        );
+        const seedCaseIdSet = new Set(seedCases.map((c) => sanitizeDocId(c.id)));
+        for (const lc of localSeedSnap.cases || []) {
+          const cleanId = sanitizeDocId(lc.id);
+          if (seedCaseIdSet.has(cleanId) || pendingDeletedSeedIds.has(cleanId)) continue;
+          if (deletedSeedKeys.has(`${lc.caseNumber}::${lc.caseName}`)) continue;
+          seedCaseIdSet.add(cleanId);
+          seedCases.push(lc);
         }
 
-        const legacy = await loadLegacyUserSnapshotIfAny(sanitizeDocId(user.uid));
-        const seedSource = legacy && (legacy.cases.length > 0 || legacy.budgets.length > 0)
-          ? legacy
-          : getLocalSnapshot();
+        const seedOps: SyncWriteOp[] = [];
+        await ensureWorkspaceRootOpIfAdminNeeded(seedOps);
 
-        const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
-
-        ops.push((batch) => {
-          batch.set(
-            metaRef,
-            stripUndefinedDeep({
-              workspaceId: TEAM_WORKSPACE_ID,
-              initialized: true,
-              sheetUrl: clampString(seedSource.sheetUrl, 1000),
-              lastDriveSyncAt: clampString(seedSource.lastDriveSyncAt, 100),
-              serverCreatedAt: serverTimestamp(),
-              serverUpdatedAt: serverTimestamp()
-            })
-          );
+        const initialMetaSerialized = stripUndefinedDeep({
+          workspaceId: TEAM_WORKSPACE_ID,
+          initialized: true,
+          schemaVersion: 2,
+          sheetUrl: clampString(seedMetaPayload.sheetUrl, 1000),
+          lastDriveSyncAt: clampString(seedMetaPayload.lastDriveSyncAt, 100),
+          sharedDriveRootFolderId: seedMetaPayload.sharedDriveRootFolderId
+            ? clampString(seedMetaPayload.sharedDriveRootFolderId, 200)
+            : undefined,
+          sharedDriveRootFolderUrl: seedMetaPayload.sharedDriveRootFolderUrl
+            ? clampString(seedMetaPayload.sharedDriveRootFolderUrl, 1000)
+            : undefined,
+          sharedDriveOwnerEmail: seedMetaPayload.sharedDriveOwnerEmail
+            ? clampString(normalizeEmail(seedMetaPayload.sharedDriveOwnerEmail), 200)
+            : undefined,
+          sharedYearFolderIds:
+            seedMetaPayload.sharedYearFolderIds &&
+            Object.keys(seedMetaPayload.sharedYearFolderIds).length > 0
+              ? seedMetaPayload.sharedYearFolderIds
+              : undefined,
+          serverCreatedAt: serverTimestamp(),
+          serverUpdatedAt: serverTimestamp()
+        });
+        seedOps.push({
+          kind: 'meta',
+          id: 'workspace',
+          path: `${wsPrefix}/${TEAM_COLLECTIONS.META}/workspace`,
+          opType: OperationType.CREATE,
+          apply: (batch) => batch.set(metaRef, initialMetaSerialized),
+          fallbackRetry: async () => {
+            await setDoc(metaRef, initialMetaSerialized);
+            return true;
+          },
+          onSuccess: () => {}
         });
 
-        const normalizedCases: ProcurementCase[] = seedSource.cases.map((c) => {
-          const docId = sanitizeDocId(c.id);
-          const createdByUid = user.uid;
-          const createdByEmail = userEmail;
-          const createdByName = c.createdByName || user.displayName || userEmail.split('@')[0];
-          const normalized: ProcurementCase = {
-            ...c,
-            id: docId,
-            createdByUid,
-            createdByEmail,
-            createdByName
-          };
-          ops.push((batch) => {
-            batch.set(doc(casesCol, docId), serializeTeamCaseForFirestore(normalized, user));
+        // 遷移成員權限至 Permission_Management
+        const adminSeed = createBootstrapAdminMember(user);
+        const memberById = new Map<string, WorkspaceMember>();
+        seedMembers.forEach((m) => memberById.set(emailToMemberDocId(m.email), m));
+        if (!memberById.has(memberKey)) {
+          memberById.set(memberKey, adminSeed);
+        }
+        memberById.forEach((m, mId) => {
+          const serializedMember = serializeTeamMemberForFirestore(m);
+          seedOps.push({
+            kind: 'member',
+            id: mId,
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.MEMBERS}/${mId}`,
+            opType: OperationType.WRITE,
+            apply: (batch) => batch.set(doc(membersCol, mId), serializedMember),
+            fallbackRetry: async () => {
+              await setDoc(doc(membersCol, mId), serializedMember);
+              return true;
+            },
+            onSuccess: () => {}
           });
-          return normalized;
         });
 
-        const normalizedBudgets: BudgetItem[] = seedSource.budgets.map((b) => {
-          const docId = sanitizeDocId(b.id);
-          const normalized: BudgetItem = { ...b, id: docId };
-          ops.push((batch) => {
-            batch.set(doc(budgetsCol, docId), serializeTeamBudgetForFirestore(normalized));
+        const normalizedBudgets: BudgetItem[] = seedBudgets.map((b) => ({
+          ...b,
+          id: sanitizeDocId(b.id)
+        }));
+        const budgetsById = new Map(normalizedBudgets.map((b) => [b.id, b]));
+
+        const normalizedCases: ProcurementCase[] = seedCases.map((c) =>
+          enqueueSeedCaseWithChildrenOps(seedOps, c, budgetsById, {
+            createdByUid: user.uid,
+            createdByEmail: userEmail,
+            createdByName: user.displayName || userEmail.split('@')[0]
+          })
+        );
+
+        normalizedBudgets.forEach((b) => {
+          const serializedBudget = serializeTeamBudgetForFirestore(b, normalizedCases);
+          seedOps.push({
+            kind: 'budget',
+            id: b.id,
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${b.id}`,
+            opType: OperationType.WRITE,
+            apply: (batch) => batch.set(doc(budgetsCol, b.id), serializedBudget),
+            fallbackRetry: async () => {
+              await setDoc(doc(budgetsCol, b.id), serializedBudget);
+              return true;
+            },
+            onSuccess: () => {}
           });
-          return normalized;
         });
 
-        const normalizedHistory = seedSource.caseHistory.map((h) => {
+        const normalizedHistory = seedHistory.map((h) => {
           const docId = sanitizeDocId(h.id);
           const normalized = { ...h, id: docId };
-          ops.push((batch) => {
-            batch.set(
-              doc(historyCol, docId),
-              serializeTeamHistoryForFirestore(normalized)
-            );
+          const serializedHistory = serializeTeamHistoryForFirestore(normalized);
+          seedOps.push({
+            kind: 'history',
+            id: docId,
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.HISTORY}/${docId}`,
+            opType: OperationType.CREATE,
+            nonCritical: true,
+            apply: (batch) => batch.set(doc(historyCol, docId), serializedHistory),
+            fallbackRetry: async () => {
+              await setDoc(doc(historyCol, docId), serializedHistory);
+              return true;
+            },
+            onSuccess: () => {}
           });
           return normalized;
         });
 
-        await commitOperationsInChunks(ops);
-
-        normalizedCases.forEach((normalized) => {
-          caseCreatorMap.set(normalized.id, {
-            createdByUid: normalized.createdByUid,
-            createdByEmail: normalized.createdByEmail
-          });
-          cloudCaseFingerprints.set(normalized.id, computeCaseFingerprint(normalized));
+        const dashboardSummary = computeVisualDashboardSummary(
+          normalizedCases,
+          normalizedBudgets,
+          TEAM_WORKSPACE_ID
+        );
+        const serializedDashboard = serializeVisualDashboardForFirestore(dashboardSummary);
+        seedOps.push({
+          kind: 'dashboard',
+          id: 'summary',
+          path: `${wsPrefix}/${TEAM_COLLECTIONS.DASHBOARD}/summary`,
+          opType: OperationType.CREATE,
+          nonCritical: true,
+          apply: (batch) => batch.set(dashboardRef, serializedDashboard),
+          fallbackRetry: async () => {
+            await setDoc(dashboardRef, serializedDashboard);
+            return true;
+          },
+          onSuccess: () => {}
         });
-        normalizedBudgets.forEach((normalized) => {
-          cloudBudgetFingerprints.set(normalized.id, computeBudgetFingerprint(normalized));
-        });
-        normalizedHistory.forEach((h) => {
-          cloudHistoryIds.add(h.id);
-        });
 
-        cloudMetaSnapshot = {
-          sheetUrl: seedSource.sheetUrl || '',
-          lastDriveSyncAt: seedSource.lastDriveSyncAt || ''
-        };
+        await commitWriteOpsWithIsolation(seedOps);
 
-        if (legacy) {
-          callbacks.onCasesSnapshot(normalizedCases);
-          callbacks.onBudgetsSnapshot(normalizedBudgets);
-          callbacks.onHistorySnapshot(seedSource.caseHistory);
-          callbacks.onMetaSnapshot(cloudMetaSnapshot);
-        }
+        // 重新從伺服器水合以取得真實 serverCreatedAt 與元資料
+        await loadNormalizedWorkspaceState(true);
+        cloudMetaSnapshot = seedMetaPayload;
+
+        const hydratedCases = getStitchedCloudCases();
+        const hydratedBudgets = Array.from(cloudBudgetsMap.values());
+        callbacks.onCasesSnapshot(hydratedCases);
+        callbacks.onBudgetsSnapshot(hydratedBudgets);
+        callbacks.onHistorySnapshot(normalizedHistory);
+        callbacks.onMetaSnapshot(cloudMetaSnapshot);
 
         callbacks.onHydratedFromCloud({
           seededFromLocal: true,
-          casesCount: normalizedCases.length,
-          budgetsCount: normalizedBudgets.length
+          casesCount: hydratedCases.length,
+          budgetsCount: hydratedBudgets.length
         });
         emitDiagnostics({
           status: 'synced',
           metaInitialized: true,
-          cloudCasesCount: normalizedCases.length,
-          cloudBudgetsCount: normalizedBudgets.length,
+          cloudCasesCount: hydratedCases.length,
+          cloudBudgetsCount: hydratedBudgets.length,
           lastSuccessAt: new Date().toISOString(),
           lastError: ''
         });
       } else {
-        const metaData = metaSnap.data();
-        metaCreatedAt = metaData.serverCreatedAt;
+        const metaData = metaSnap.exists() ? metaSnap.data() : {};
+        const isMetaInitialized = metaSnap.exists();
         cloudMetaSnapshot = {
           sheetUrl: typeof metaData.sheetUrl === 'string' ? metaData.sheetUrl : '',
           lastDriveSyncAt:
@@ -1411,70 +2228,539 @@ export async function startFirestoreWorkspaceSync(
           sharedDriveOwnerEmail:
             typeof metaData.sharedDriveOwnerEmail === 'string'
               ? metaData.sharedDriveOwnerEmail
-              : ''
+              : '',
+          sharedYearFolderIds: sanitizeSharedYearFolderIds(metaData.sharedYearFolderIds)
         };
+        if (!isMetaInitialized) {
+          emitDiagnostics({ metaInitialized: false });
+        }
 
-        const [casesSnap, budgetsSnap, historySnap, legacySnapshot] = await Promise.all([
-          getDocsServerFirst(query(casesCol, where('workspaceId', '==', TEAM_WORKSPACE_ID))),
-          getDocsServerFirst(query(budgetsCol, where('workspaceId', '==', TEAM_WORKSPACE_ID))),
-          access.role === 'admin'
-            ? getDocsServerFirst(query(historyCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)))
-            : Promise.resolve(null),
-          access.role === 'admin'
-            ? loadLegacyUserSnapshotIfAny(sanitizeDocId(user.uid))
-            : Promise.resolve(null)
-        ]);
+        const isAdmin = access.role === 'admin';
+        const [{ initialCases: loadedCases, initialBudgets: loadedBudgets, initialHistory: loadedHistory, dashboardExists }, legacySnapshot, legacyCollections] =
+          await Promise.all([
+            loadNormalizedWorkspaceState(isAdmin),
+            isAdmin ? loadLegacyUserSnapshotIfAny(sanitizeDocId(user.uid)) : Promise.resolve(null),
+            loadLegacyCollectionsData(isAdmin)
+          ]);
 
         if (disposed) return;
 
-        const initialCases: ProcurementCase[] = [];
-        casesSnap.forEach((d) => {
-          const data = d.data();
-          if (isFirestoreTimestamp(data.serverCreatedAt)) {
-            caseCreatedAtMap.set(d.id, data.serverCreatedAt);
-          }
-          caseCreatorMap.set(d.id, {
-            createdByUid:
-              typeof data.createdByUid === 'string' && data.createdByUid.trim()
-                ? data.createdByUid.trim()
-                : undefined,
-            createdByEmail:
-              typeof data.createdByEmail === 'string' && data.createdByEmail.trim()
-                ? data.createdByEmail.trim()
-                : undefined,
-            assignedToEmail:
-              typeof data.assignedToEmail === 'string' && data.assignedToEmail.trim()
-                ? data.assignedToEmail.trim()
-                : undefined
-          });
-          const clean = stripFirestoreSystemFields(data) as ProcurementCase;
-          cloudCaseFingerprints.set(d.id, computeCaseFingerprint(clean));
-          initialCases.push(clean);
+        let initialCases = loadedCases;
+        let initialBudgets = loadedBudgets;
+        let initialHistory = loadedHistory;
+
+        const legacyFallback = mergeMissingLegacyIntoNormalized({
+          baseCases: initialCases,
+          baseBudgets: initialBudgets,
+          history: initialHistory,
+          legacyCases: legacyCollections?.legacyCases || [],
+          legacyBudgets: legacyCollections?.legacyBudgets || [],
+          personalCases: isAdmin ? legacySnapshot?.cases || [] : [],
+          personalBudgets: isAdmin ? legacySnapshot?.budgets || [] : []
         });
 
-        const initialBudgets: BudgetItem[] = [];
-        budgetsSnap.forEach((d) => {
-          const data = d.data();
-          if (isFirestoreTimestamp(data.serverCreatedAt)) {
-            budgetCreatedAtMap.set(d.id, data.serverCreatedAt);
-          }
-          const clean = stripFirestoreSystemFields(data) as BudgetItem;
-          cloudBudgetFingerprints.set(d.id, computeBudgetFingerprint(clean));
-          initialBudgets.push(clean);
-        });
+        // 增量補齊與舊版資料修復：
+        // 1. 若為管理員，補建根文件 /workspaces/tfd_telecom_main 與遷移缺漏的 Permission_Management 成員
+        // 2. 逐案／逐科目比對並補齊 Case_Master / Budget_Master 缺漏的 legacy 集合資料（非管理員亦以唯讀視角讀入團隊 legacy 案件）
+        // 3. 補齊既有案件缺漏的 Case_Timeline / Payment_Reimbursement / Visual_Dashboard
+        const backfillOps: SyncWriteOp[] = [];
+        let didBackfillPrimaryCollections = false;
 
-        const initialHistory: CaseHistoryEntry[] = [];
-        if (historySnap) {
-          historySnap.forEach((d) => {
-            cloudHistoryIds.add(d.id);
-            initialHistory.push(stripFirestoreSystemFields(d.data()) as CaseHistoryEntry);
+        if (isAdmin) {
+          await ensureWorkspaceRootOpIfAdminNeeded(backfillOps);
+
+          const existingPermSnap = await getDocsServerFirst(
+            query(membersCol, where('workspaceId', '==', TEAM_WORKSPACE_ID))
+          ).catch(() => null);
+          const existingPermIds = new Set<string>();
+          existingPermSnap?.forEach((d) => existingPermIds.add(d.id));
+          for (const lm of legacyCollections?.legacyMembers || []) {
+            const mId = emailToMemberDocId(lm.email);
+            if (!existingPermIds.has(mId)) {
+              existingPermIds.add(mId);
+              const serializedMember = serializeTeamMemberForFirestore(lm);
+              backfillOps.push({
+                kind: 'member',
+                id: mId,
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.MEMBERS}/${mId}`,
+                opType: OperationType.CREATE,
+                apply: (batch) => batch.set(doc(membersCol, mId), serializedMember),
+                fallbackRetry: async () => {
+                  await setDoc(doc(membersCol, mId), serializedMember);
+                  return true;
+                },
+                onSuccess: () => {}
+              });
+            }
+          }
+
+          const backfillBudgetsSource = legacyFallback.missingBudgets;
+          const normalizedBackfillBudgets: BudgetItem[] = backfillBudgetsSource.map((b) => ({
+            ...b,
+            id: sanitizeDocId(b.id)
+          }));
+          const effectiveBudgetsForSeed = [
+            ...initialBudgets,
+            ...normalizedBackfillBudgets
+          ];
+          const seedBudgetsById = new Map(
+            effectiveBudgetsForSeed.map((b) => [sanitizeDocId(b.id), b])
+          );
+
+          const backfillCasesSource = legacyFallback.missingCases;
+
+          const seededCasesForBudgetRollup = backfillCasesSource.map((c) => {
+            didBackfillPrimaryCollections = true;
+            return enqueueSeedCaseWithChildrenOps(backfillOps, c, seedBudgetsById, {
+              createdByUid: user.uid,
+              createdByEmail: userEmail,
+              createdByName: user.displayName || userEmail.split('@')[0]
+            });
           });
-          initialHistory.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+
+          const rollupCasesPool = [
+            ...initialCases,
+            ...seededCasesForBudgetRollup
+          ];
+          normalizedBackfillBudgets.forEach((b) => {
+            didBackfillPrimaryCollections = true;
+            const serializedBudget = serializeTeamBudgetForFirestore(b, rollupCasesPool);
+            backfillOps.push({
+              kind: 'budget',
+              id: b.id,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${b.id}`,
+              opType: OperationType.CREATE,
+              apply: (batch) => batch.set(doc(budgetsCol, b.id), serializedBudget),
+              fallbackRetry: async () => {
+                await setDoc(doc(budgetsCol, b.id), serializedBudget);
+                return true;
+              },
+              onSuccess: () => {}
+            });
+          });
+
+          if (initialHistory.length === 0 && legacyCollections?.legacyHistory.length) {
+            legacyCollections.legacyHistory.forEach((h) => {
+              const docId = sanitizeDocId(h.id);
+              const normalized = { ...h, id: docId };
+              const serializedHistory = serializeTeamHistoryForFirestore(normalized);
+              backfillOps.push({
+                kind: 'history',
+                id: docId,
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.HISTORY}/${docId}`,
+                opType: OperationType.CREATE,
+                nonCritical: true,
+                apply: (batch) => batch.set(doc(historyCol, docId), serializedHistory),
+                fallbackRetry: async () => {
+                  await setDoc(doc(historyCol, docId), serializedHistory);
+                  return true;
+                },
+                onSuccess: () => {}
+              });
+            });
+          }
         }
 
-        // 自動檢查本機與舊空間是否有自建非範本案件、未同步編修或預算尚未上傳至團隊雲端
+        if (isAdmin && metaSnap.exists()) {
+          const allowedMetaKeysSet = new Set<string>(TEAM_META_ALLOWED_KEYS);
+          const metaKeys = Object.keys(metaData);
+          const metaNeedsRepair =
+            metaKeys.some((k) => !allowedMetaKeysSet.has(k)) ||
+            metaData.workspaceId !== TEAM_WORKSPACE_ID ||
+            typeof metaData.initialized !== 'boolean' ||
+            !isFirestoreTimestamp(metaData.serverCreatedAt);
+          if (metaNeedsRepair) {
+            const repairedMetaPayload = stripUndefinedDeep({
+              workspaceId: TEAM_WORKSPACE_ID,
+              initialized: true,
+              schemaVersion: 2,
+              sheetUrl: clampString(cloudMetaSnapshot.sheetUrl, 1000),
+              lastDriveSyncAt: clampString(cloudMetaSnapshot.lastDriveSyncAt, 100),
+              sharedDriveRootFolderId: cloudMetaSnapshot.sharedDriveRootFolderId
+                ? clampString(cloudMetaSnapshot.sharedDriveRootFolderId, 200)
+                : undefined,
+              sharedDriveRootFolderUrl: cloudMetaSnapshot.sharedDriveRootFolderUrl
+                ? clampString(cloudMetaSnapshot.sharedDriveRootFolderUrl, 1000)
+                : undefined,
+              sharedDriveOwnerEmail: cloudMetaSnapshot.sharedDriveOwnerEmail
+                ? clampString(normalizeEmail(cloudMetaSnapshot.sharedDriveOwnerEmail), 200)
+                : undefined,
+              sharedYearFolderIds:
+                cloudMetaSnapshot.sharedYearFolderIds &&
+                Object.keys(cloudMetaSnapshot.sharedYearFolderIds).length > 0
+                  ? cloudMetaSnapshot.sharedYearFolderIds
+                  : undefined,
+              serverCreatedAt: isFirestoreTimestamp(metaData.serverCreatedAt)
+                ? metaData.serverCreatedAt
+                : serverTimestamp(),
+              serverUpdatedAt: serverTimestamp()
+            });
+            backfillOps.push({
+              kind: 'meta',
+              id: 'workspace',
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.META}/workspace`,
+              opType: OperationType.UPDATE,
+              nonCritical: true,
+              apply: (batch) => batch.set(metaRef, repairedMetaPayload),
+              fallbackRetry: async () => {
+                await setDoc(metaRef, repairedMetaPayload);
+                return true;
+              },
+              onSuccess: () => {}
+            });
+          }
+        }
+
+        const budgetsById = new Map(initialBudgets.map((b) => [sanitizeDocId(b.id), b]));
+        if (isAdmin) {
+          const allowedBudgetKeysSet = new Set<string>(TEAM_BUDGET_ALLOWED_KEYS);
+          for (const b of initialBudgets) {
+            const bId = sanitizeDocId(b.id);
+            const existingBudgetMeta = budgetCloudMetaMap.get(bId);
+            if (!existingBudgetMeta) continue;
+            const hasUnexpectedBudgetKeys = existingBudgetMeta.keys.some(
+              (k) => !allowedBudgetKeysSet.has(k)
+            );
+            const budgetNeedsRepair =
+              hasUnexpectedBudgetKeys ||
+              !existingBudgetMeta.hasValidServerCreatedAt ||
+              existingBudgetMeta.id !== bId ||
+              existingBudgetMeta.workspaceId !== TEAM_WORKSPACE_ID;
+            if (budgetNeedsRepair) {
+              const repairBudgetRef = doc(budgetsCol, bId);
+              let repairedBudgetMeta: ExistingCloudBudgetMeta | undefined;
+              backfillOps.push({
+                kind: 'budget',
+                id: bId,
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${bId}`,
+                opType: OperationType.UPDATE,
+                nonCritical: true,
+                apply: (batch) => {
+                  const built = buildTeamBudgetUpdatePayload({
+                    budgetItem: { ...b, id: bId },
+                    allCases: initialCases,
+                    existingMeta: existingBudgetMeta,
+                    isAdmin: true
+                  });
+                  repairedBudgetMeta = built.nextMeta;
+                  batch.update(repairBudgetRef, built.payload);
+                },
+                fallbackRetry: async () => {
+                  repairedBudgetMeta = await updateOrRepairTeamBudgetDoc({
+                    ref: repairBudgetRef,
+                    budgetItem: { ...b, id: bId },
+                    allCases: initialCases,
+                    existingMeta: existingBudgetMeta,
+                    isAdmin: true
+                  });
+                  return true;
+                },
+                onSuccess: () => {
+                  if (repairedBudgetMeta) {
+                    budgetCloudMetaMap.set(bId, repairedBudgetMeta);
+                  }
+                }
+              });
+            }
+          }
+        }
+
+        const allowedCaseKeysSet = new Set<string>(TEAM_CASE_ALLOWED_KEYS);
+        const allowedTimelineKeysSet = new Set<string>(TEAM_TIMELINE_ALLOWED_KEYS);
+        const allowedPaymentKeysSet = new Set<string>(TEAM_PAYMENT_ALLOWED_KEYS);
+        for (const c of initialCases) {
+          const canEditThisCase = canUserEditCase(access, c) || canUserEditBilling(access, c);
+          if (!canEditThisCase) continue;
+          const docId = sanitizeDocId(c.id);
+          const budgetCode = c.budgetItemId
+            ? budgetsById.get(sanitizeDocId(c.budgetItemId))?.budgetCode || c.budgetCode
+            : undefined;
+          const existingCaseMeta = caseCloudMetaMap.get(docId);
+          if (isAdmin && existingCaseMeta) {
+            const hasUnexpectedKeys = existingCaseMeta.keys.some((k) => !allowedCaseKeysSet.has(k));
+            const needsSchemaRepair =
+              hasUnexpectedKeys ||
+              !existingCaseMeta.hasValidServerCreatedAt ||
+              existingCaseMeta.id !== docId ||
+              existingCaseMeta.workspaceId !== TEAM_WORKSPACE_ID ||
+              !existingCaseMeta.createdByUid ||
+              !existingCaseMeta.createdByEmail;
+            if (needsSchemaRepair) {
+              const repairRef = doc(casesCol, docId);
+              let repairedMeta: ExistingCloudCaseMeta | undefined;
+              backfillOps.push({
+                kind: 'case',
+                id: docId,
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+                opType: OperationType.UPDATE,
+                nonCritical: true,
+                apply: (batch) => {
+                  const built = buildTeamCaseUpdatePayload({
+                    caseItem: c,
+                    fallbackUser: user,
+                    existingMeta: existingCaseMeta,
+                    access,
+                    resolvedBudgetCode: budgetCode
+                  });
+                  repairedMeta = built.nextMeta;
+                  batch.update(repairRef, built.payload);
+                },
+                fallbackRetry: async () => {
+                  repairedMeta = await updateOrRepairTeamCaseDoc({
+                    ref: repairRef,
+                    caseItem: c,
+                    fallbackUser: user,
+                    existingMeta: existingCaseMeta,
+                    access,
+                    resolvedBudgetCode: budgetCode
+                  });
+                  return true;
+                },
+                onSuccess: () => {
+                  if (repairedMeta) {
+                    caseCloudMetaMap.set(docId, repairedMeta);
+                    caseCreatorMap.set(docId, {
+                      createdByUid: repairedMeta.createdByUid,
+                      createdByEmail: repairedMeta.createdByEmail,
+                      assignedToEmail: repairedMeta.assignedToEmail
+                    });
+                  }
+                }
+              });
+            }
+          }
+          for (const node of c.nodes || []) {
+            const tlId = makeNormalizedChildDocId(c.id, node.code);
+            const existingTlMeta = timelineCloudMetaMap.get(tlId);
+            if (!existingTlMeta) {
+              const serialized = serializeCaseTimelineNodeForFirestore(c, node);
+              const fp = computeTimelineChildFingerprint(c, node);
+              backfillOps.push({
+                kind: 'timeline',
+                id: tlId,
+                parentCaseId: sanitizeDocId(c.id),
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.TIMELINE}/${tlId}`,
+                opType: OperationType.CREATE,
+                apply: (batch) => batch.set(doc(timelineCol, tlId), serialized),
+                fallbackRetry: async () => {
+                  await setDoc(doc(timelineCol, tlId), serialized);
+                  return true;
+                },
+                onSuccess: () => {
+                  timelineCloudMetaMap.set(tlId, {
+                    hasValidServerCreatedAt: true,
+                    id: tlId,
+                    workspaceId: TEAM_WORKSPACE_ID,
+                    caseId: c.id,
+                    code: node.code,
+                    keys: Object.keys(serialized)
+                  });
+                  cloudTimelineFingerprints.set(tlId, fp);
+                  if (!cloudTimelineByCaseMap.has(c.id)) {
+                    cloudTimelineByCaseMap.set(c.id, new Map());
+                  }
+                  cloudTimelineByCaseMap.get(c.id)!.set(node.code, node);
+                  if (!cloudTimelineDocIdsByCase.has(c.id)) {
+                    cloudTimelineDocIdsByCase.set(c.id, new Set());
+                  }
+                  cloudTimelineDocIdsByCase.get(c.id)!.add(tlId);
+                }
+              });
+            } else if (isAdmin) {
+              const tlHasUnexpectedKeys = existingTlMeta.keys.some(
+                (k) => !allowedTimelineKeysSet.has(k)
+              );
+              const tlNeedsRepair =
+                tlHasUnexpectedKeys ||
+                !existingTlMeta.hasValidServerCreatedAt ||
+                existingTlMeta.id !== tlId ||
+                existingTlMeta.workspaceId !== TEAM_WORKSPACE_ID ||
+                existingTlMeta.caseId !== sanitizeDocId(c.id) ||
+                existingTlMeta.code !== node.code;
+              if (tlNeedsRepair) {
+                const tlRef = doc(timelineCol, tlId);
+                let repairedTlMeta: ExistingCloudChildMeta | undefined;
+                backfillOps.push({
+                  kind: 'timeline',
+                  id: tlId,
+                  parentCaseId: sanitizeDocId(c.id),
+                  path: `${wsPrefix}/${TEAM_COLLECTIONS.TIMELINE}/${tlId}`,
+                  opType: OperationType.UPDATE,
+                  nonCritical: true,
+                  apply: (batch) => {
+                    const built = buildCaseTimelineUpdatePayload({
+                      caseItem: c,
+                      node,
+                      existingMeta: existingTlMeta,
+                      isAdmin: true
+                    });
+                    repairedTlMeta = built.nextMeta;
+                    batch.update(tlRef, built.payload);
+                  },
+                  fallbackRetry: async () => {
+                    repairedTlMeta = await updateOrRepairCaseTimelineDoc({
+                      ref: tlRef,
+                      caseItem: c,
+                      node,
+                      existingMeta: existingTlMeta,
+                      isAdmin: true
+                    });
+                    return true;
+                  },
+                  onSuccess: () => {
+                    if (repairedTlMeta) {
+                      timelineCloudMetaMap.set(tlId, repairedTlMeta);
+                    }
+                  }
+                });
+              }
+            }
+          }
+          for (const inst of c.installments || []) {
+            const payId = makeNormalizedChildDocId(c.id, inst.id);
+            const existingPayMeta = paymentCloudMetaMap.get(payId);
+            if (!existingPayMeta) {
+              const serialized = serializePaymentReimbursementForFirestore(c, inst, budgetCode);
+              const fp = computePaymentChildFingerprint(c, inst, budgetCode);
+              backfillOps.push({
+                kind: 'payment',
+                id: payId,
+                parentCaseId: sanitizeDocId(c.id),
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.PAYMENTS}/${payId}`,
+                opType: OperationType.CREATE,
+                apply: (batch) => batch.set(doc(paymentsCol, payId), serialized),
+                fallbackRetry: async () => {
+                  await setDoc(doc(paymentsCol, payId), serialized);
+                  return true;
+                },
+                onSuccess: () => {
+                  paymentCloudMetaMap.set(payId, {
+                    hasValidServerCreatedAt: true,
+                    id: payId,
+                    workspaceId: TEAM_WORKSPACE_ID,
+                    caseId: c.id,
+                    keys: Object.keys(serialized)
+                  });
+                  cloudPaymentFingerprints.set(payId, fp);
+                  if (!cloudPaymentsByCaseMap.has(c.id)) {
+                    cloudPaymentsByCaseMap.set(c.id, new Map());
+                  }
+                  cloudPaymentsByCaseMap.get(c.id)!.set(inst.id, inst);
+                  if (!cloudPaymentDocIdsByCase.has(c.id)) {
+                    cloudPaymentDocIdsByCase.set(c.id, new Set());
+                  }
+                  cloudPaymentDocIdsByCase.get(c.id)!.add(payId);
+                }
+              });
+            } else if (isAdmin) {
+              const payHasUnexpectedKeys = existingPayMeta.keys.some(
+                (k) => !allowedPaymentKeysSet.has(k)
+              );
+              const payNeedsRepair =
+                payHasUnexpectedKeys ||
+                !existingPayMeta.hasValidServerCreatedAt ||
+                existingPayMeta.id !== payId ||
+                existingPayMeta.workspaceId !== TEAM_WORKSPACE_ID ||
+                existingPayMeta.caseId !== sanitizeDocId(c.id);
+              if (payNeedsRepair) {
+                const payRef = doc(paymentsCol, payId);
+                let repairedPayMeta: ExistingCloudChildMeta | undefined;
+                backfillOps.push({
+                  kind: 'payment',
+                  id: payId,
+                  parentCaseId: sanitizeDocId(c.id),
+                  path: `${wsPrefix}/${TEAM_COLLECTIONS.PAYMENTS}/${payId}`,
+                  opType: OperationType.UPDATE,
+                  nonCritical: true,
+                  apply: (batch) => {
+                    const built = buildPaymentReimbursementUpdatePayload({
+                      caseItem: c,
+                      installment: inst,
+                      resolvedBudgetCode: budgetCode,
+                      existingMeta: existingPayMeta,
+                      isAdmin: true
+                    });
+                    repairedPayMeta = built.nextMeta;
+                    batch.update(payRef, built.payload);
+                  },
+                  fallbackRetry: async () => {
+                    repairedPayMeta = await updateOrRepairPaymentReimbursementDoc({
+                      ref: payRef,
+                      caseItem: c,
+                      installment: inst,
+                      resolvedBudgetCode: budgetCode,
+                      existingMeta: existingPayMeta,
+                      isAdmin: true
+                    });
+                    return true;
+                  },
+                  onSuccess: () => {
+                    if (repairedPayMeta) {
+                      paymentCloudMetaMap.set(payId, repairedPayMeta);
+                    }
+                  }
+                });
+              }
+            }
+          }
+        }
+        if (!dashboardExists) {
+          const summary = computeVisualDashboardSummary(
+            initialCases,
+            initialBudgets,
+            TEAM_WORKSPACE_ID
+          );
+          const dashFp = computeDashboardFingerprint(summary);
+          backfillOps.push({
+            kind: 'dashboard',
+            id: 'summary',
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.DASHBOARD}/summary`,
+            opType: OperationType.CREATE,
+            nonCritical: true,
+            apply: (batch) =>
+              batch.set(dashboardRef, serializeVisualDashboardForFirestore(summary)),
+            fallbackRetry: async () => {
+              await setDoc(dashboardRef, serializeVisualDashboardForFirestore(summary));
+              return true;
+            },
+            onSuccess: () => {
+              dashboardMeta = { hasValidServerCreatedAt: true };
+              cloudDashboardFingerprint = dashFp;
+            }
+          });
+        }
+        if (backfillOps.length > 0) {
+          await commitWriteOpsWithIsolation(backfillOps);
+          if (didBackfillPrimaryCollections) {
+            const refreshed = await loadNormalizedWorkspaceState(isAdmin);
+            initialCases = refreshed.initialCases;
+            initialBudgets = refreshed.initialBudgets;
+            initialHistory = refreshed.initialHistory;
+          }
+        } else if (!isAdmin && (legacyFallback.missingCases.length > 0 || legacyFallback.missingBudgets.length > 0)) {
+          initialCases = legacyFallback.mergedCases;
+          initialBudgets = legacyFallback.mergedBudgets;
+        }
+        if (isAdmin && (legacyFallback.missingCases.length > 0 || legacyFallback.missingBudgets.length > 0)) {
+          const postRefreshedFallback = mergeMissingLegacyIntoNormalized({
+            baseCases: initialCases,
+            baseBudgets: initialBudgets,
+            history: initialHistory,
+            legacyCases: legacyFallback.missingCases,
+            legacyBudgets: legacyFallback.missingBudgets
+          });
+          initialCases = postRefreshedFallback.mergedCases;
+          initialBudgets = postRefreshedFallback.mergedBudgets;
+        }
+
         const localSnap = getLocalSnapshot();
+        (localSnap.caseHistory || []).forEach((h) => {
+          knownLocalHistoryIdsAtHydration.add(sanitizeDocId(h.id));
+        });
         const pendingDirtyIds = loadPendingDirtyCaseIds();
+        const pendingDeletedIds = loadPendingDeletedCaseIds();
+        const pendingDirtyBudgetIds = loadPendingDirtyBudgetIds();
+        const pendingDeletedBudgetIds = loadPendingDeletedBudgetIds();
         const cloudCaseIdSetBeforeMerge = new Set(initialCases.map((c) => sanitizeDocId(c.id)));
         const reconciled = reconcileWorkspaceSnapshots({
           cloudCases: initialCases,
@@ -1485,6 +2771,10 @@ export async function startFirestoreWorkspaceSync(
           canCreateCase: access.permissions.canCreateCase,
           canManageBudgets: access.permissions.canManageBudgets,
           pendingDirtyCaseIds: pendingDirtyIds,
+          pendingDeletedCaseIds: pendingDeletedIds,
+          pendingDirtyBudgetIds,
+          pendingDeletedBudgetIds,
+          syncMode: loadCloudSyncMode(),
           accessState: access
         });
 
@@ -1492,11 +2782,13 @@ export async function startFirestoreWorkspaceSync(
         let finalBudgets = initialBudgets;
         let mergedLocalCasesCount = 0;
         let pendingConsentCount = 0;
+        const skippedPermissionItems = reconciled.skippedPermissionItems;
 
         const requiresConsentModal =
-          reconciled.casesToUpload.length > 0 && Boolean(callbacks.onSyncConsentRequired);
+          initialCases.length > 0 &&
+          reconciled.casesToUpload.length > 0 &&
+          Boolean(callbacks.onSyncConsentRequired);
 
-        // 步驟 1：先從雲端載入最新進度並立即套用顯示；若有未上傳的本機異動且有註冊確認視窗，先待承辦人員同意後再寫入雲端
         if (requiresConsentModal) {
           callbacks.onCasesSnapshot(initialCases);
 
@@ -1507,39 +2799,61 @@ export async function startFirestoreWorkspaceSync(
               const docId = sanitizeDocId(b.id);
               const normalized: BudgetItem = { ...b, id: docId };
               const fp = computeBudgetFingerprint(normalized);
+              const existingBudgetMeta = budgetCloudMetaMap.get(docId);
+              let nextBudgetMeta: ExistingCloudBudgetMeta = {
+                hasValidServerCreatedAt: true,
+                id: docId,
+                workspaceId: TEAM_WORKSPACE_ID,
+                keys: Object.keys(serializeTeamBudgetForFirestore(normalized, initialCases))
+              };
               budgetOps.push({
                 kind: 'budget',
                 id: docId,
-                path: `${wsPrefix}/budgets/${docId}`,
-                opType: OperationType.WRITE,
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${docId}`,
+                opType: existingBudgetMeta ? OperationType.UPDATE : OperationType.WRITE,
                 apply: (batch) => {
-                  batch.set(doc(budgetsCol, docId), serializeTeamBudgetForFirestore(normalized));
+                  const ref = doc(budgetsCol, docId);
+                  if (existingBudgetMeta) {
+                    const built = buildTeamBudgetUpdatePayload({
+                      budgetItem: normalized,
+                      allCases: initialCases,
+                      existingMeta: existingBudgetMeta,
+                      isAdmin: access.role === 'admin'
+                    });
+                    nextBudgetMeta = built.nextMeta;
+                    batch.update(ref, built.payload);
+                  } else {
+                    batch.set(ref, serializeTeamBudgetForFirestore(normalized, initialCases));
+                  }
                 },
                 fallbackRetry: async () => {
                   const ref = doc(budgetsCol, docId);
                   const snap = await getDocServerFirst(ref);
-                  const serverCreated =
-                    snap.exists() && isFirestoreTimestamp(snap.data().serverCreatedAt)
-                      ? snap.data().serverCreatedAt
-                      : undefined;
-                  if (serverCreated) {
-                    budgetCreatedAtMap.set(docId, serverCreated);
+                  if (snap.exists()) {
+                    const snapMeta = extractBudgetCloudMeta(snap.data());
+                    budgetCloudMetaMap.set(docId, snapMeta);
+                    nextBudgetMeta = await updateOrRepairTeamBudgetDoc({
+                      ref,
+                      budgetItem: normalized,
+                      allCases: initialCases,
+                      existingMeta: snapMeta,
+                      isAdmin: access.role === 'admin'
+                    });
+                    return true;
                   }
-                  await setDoc(ref, serializeTeamBudgetForFirestore(normalized, serverCreated));
+                  await setDoc(ref, serializeTeamBudgetForFirestore(normalized, initialCases));
                   return true;
                 },
                 onSuccess: () => {
+                  budgetCloudMetaMap.set(docId, nextBudgetMeta);
+                  cloudBudgetsMap.set(docId, normalized);
                   cloudBudgetFingerprints.set(docId, fp);
                   syncedBudgets.set(docId, normalized);
                 }
               });
             });
             await commitWriteOpsWithIsolation(budgetOps);
-            const mergedBudgetMap = new Map<string, BudgetItem>(
-              initialBudgets.map((b) => [sanitizeDocId(b.id), b])
-            );
-            syncedBudgets.forEach((item, docId) => mergedBudgetMap.set(docId, item));
-            finalBudgets = Array.from(mergedBudgetMap.values());
+            finalBudgets = Array.from(cloudBudgetsMap.values());
           }
           callbacks.onBudgetsSnapshot(finalBudgets);
 
@@ -1564,25 +2878,44 @@ export async function startFirestoreWorkspaceSync(
           const syncedCaseItems = new Map<string, ProcurementCase>();
           const syncedBudgetItems = new Map<string, BudgetItem>();
 
+          const projectedBudgetsMap = new Map(budgetsById);
+          reconciled.budgetsToUpload.forEach((b) => {
+            projectedBudgetsMap.set(sanitizeDocId(b.id), { ...b, id: sanitizeDocId(b.id) });
+          });
+
           reconciled.casesToUpload.forEach((c) => {
             const docId = sanitizeDocId(c.id);
             const isExisting = cloudCaseIdSetBeforeMerge.has(docId);
-            const existingCreatedAt = isExisting ? caseCreatedAtMap.get(docId) : undefined;
+            const existingMeta = isExisting ? caseCloudMetaMap.get(docId) : undefined;
             const existingCreator = isExisting ? caseCreatorMap.get(docId) : undefined;
+            const resolvedBudgetCode = c.budgetItemId
+              ? projectedBudgetsMap.get(sanitizeDocId(c.budgetItemId))?.budgetCode || c.budgetCode
+              : undefined;
+
+            const adminPreservedUid =
+              access.role === 'admin' ? c.createdByUid || user.uid : user.uid;
+            const adminPreservedEmail =
+              access.role === 'admin'
+                ? normalizeEmail(c.createdByEmail) || userEmail
+                : userEmail;
+            const adminPreservedName =
+              c.createdByName || user.displayName || adminPreservedEmail.split('@')[0];
 
             const normalized: ProcurementCase = isExisting
               ? {
                   ...c,
                   id: docId,
+                  budgetCode: resolvedBudgetCode,
                   createdByUid: existingCreator?.createdByUid || c.createdByUid,
                   createdByEmail: existingCreator?.createdByEmail || c.createdByEmail
                 }
               : {
                   ...c,
                   id: docId,
-                  createdByUid: user.uid,
-                  createdByEmail: userEmail,
-                  createdByName: c.createdByName || user.displayName || userEmail.split('@')[0]
+                  budgetCode: resolvedBudgetCode,
+                  createdByUid: adminPreservedUid,
+                  createdByEmail: adminPreservedEmail,
+                  createdByName: adminPreservedName
                 };
 
             const creatorInfo = isExisting
@@ -1590,50 +2923,73 @@ export async function startFirestoreWorkspaceSync(
                   createdByUid: normalized.createdByUid,
                   createdByEmail: normalized.createdByEmail
                 }
-              : { createdByUid: user.uid, createdByEmail: userEmail };
+              : { createdByUid: adminPreservedUid, createdByEmail: adminPreservedEmail };
 
             let effectiveCase = normalized;
             let effectiveFp = computeCaseFingerprint(normalized);
             let effectiveCreator = creatorInfo;
+            let nextMeta: ExistingCloudCaseMeta = {
+              hasValidServerCreatedAt: true,
+              createdByUid: creatorInfo.createdByUid,
+              createdByEmail: creatorInfo.createdByEmail,
+              assignedToEmail: normalized.assignedToEmail,
+              budgetCode: resolvedBudgetCode,
+              id: docId,
+              workspaceId: TEAM_WORKSPACE_ID,
+              keys: Object.keys(
+                serializeTeamCaseForFirestore(
+                  normalized,
+                  user,
+                  undefined,
+                  undefined,
+                  resolvedBudgetCode
+                )
+              )
+            };
 
             mergeOps.push({
               kind: 'case',
               id: docId,
-              path: `${wsPrefix}/cases/${docId}`,
-              opType: OperationType.WRITE,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+              opType: isExisting ? OperationType.UPDATE : OperationType.WRITE,
               dirtyCaseId: docId,
               committedFp: effectiveFp,
               apply: (batch) => {
-                batch.set(
-                  doc(casesCol, docId),
-                  serializeTeamCaseForFirestore(
-                    normalized,
-                    user,
-                    existingCreatedAt,
-                    isExisting ? existingCreator : undefined
-                  )
-                );
+                const ref = doc(casesCol, docId);
+                if (isExisting && existingMeta) {
+                  const built = buildTeamCaseUpdatePayload({
+                    caseItem: normalized,
+                    fallbackUser: user,
+                    existingMeta,
+                    access,
+                    resolvedBudgetCode
+                  });
+                  nextMeta = built.nextMeta;
+                  batch.update(ref, built.payload);
+                } else {
+                  batch.set(
+                    ref,
+                    serializeTeamCaseChecked(
+                      normalized,
+                      user,
+                      undefined,
+                      undefined,
+                      resolvedBudgetCode,
+                      'Case_Master merge create'
+                    )
+                  );
+                }
               },
               fallbackRetry: async () => {
                 const ref = doc(casesCol, docId);
                 const snap = await getDocServerFirst(ref);
                 if (snap.exists()) {
-                  const snapData = snap.data();
-                  const serverCreated = isFirestoreTimestamp(snapData.serverCreatedAt)
-                    ? snapData.serverCreatedAt
-                    : undefined;
-                  if (serverCreated) {
-                    caseCreatedAtMap.set(docId, serverCreated);
-                  }
+                  const snapMeta = extractCaseCloudMeta(snap.data());
+                  caseCloudMetaMap.set(docId, snapMeta);
                   const serverCreator = {
-                    createdByUid:
-                      typeof snapData.createdByUid === 'string' && snapData.createdByUid.trim()
-                        ? snapData.createdByUid.trim()
-                        : undefined,
-                    createdByEmail:
-                      typeof snapData.createdByEmail === 'string' && snapData.createdByEmail.trim()
-                        ? snapData.createdByEmail.trim()
-                        : undefined
+                    createdByUid: snapMeta.createdByUid,
+                    createdByEmail: snapMeta.createdByEmail,
+                    assignedToEmail: snapMeta.assignedToEmail
                   };
                   caseCreatorMap.set(docId, serverCreator);
                   effectiveCreator = {
@@ -1646,63 +3002,128 @@ export async function startFirestoreWorkspaceSync(
                     createdByEmail: serverCreator.createdByEmail || normalized.createdByEmail
                   };
                   effectiveFp = computeCaseFingerprint(effectiveCase);
-                  await setDoc(
+                  nextMeta = await updateOrRepairTeamCaseDoc({
                     ref,
-                    serializeTeamCaseForFirestore(
-                      effectiveCase,
-                      user,
-                      serverCreated,
-                      serverCreator
-                    )
-                  );
+                    caseItem: effectiveCase,
+                    fallbackUser: user,
+                    existingMeta: snapMeta,
+                    access,
+                    resolvedBudgetCode
+                  });
                   return true;
                 }
+                const isAdminRole = access.role === 'admin';
+                const createUid = isAdminRole ? normalized.createdByUid || user.uid : user.uid;
+                const createEmail = isAdminRole
+                  ? normalizeEmail(normalized.createdByEmail) || userEmail
+                  : userEmail;
                 const createCase: ProcurementCase = {
                   ...normalized,
-                  createdByUid: user.uid,
-                  createdByEmail: userEmail,
-                  createdByName: normalized.createdByName || user.displayName || userEmail.split('@')[0]
+                  createdByUid: createUid,
+                  createdByEmail: createEmail,
+                  createdByName:
+                    normalized.createdByName || user.displayName || createEmail.split('@')[0]
                 };
-                effectiveCreator = { createdByUid: user.uid, createdByEmail: userEmail };
+                effectiveCreator = { createdByUid: createUid, createdByEmail: createEmail };
                 effectiveCase = createCase;
                 effectiveFp = computeCaseFingerprint(createCase);
-                await setDoc(ref, serializeTeamCaseForFirestore(createCase, user));
+                const serializedCreate = serializeTeamCaseForFirestore(
+                  createCase,
+                  user,
+                  undefined,
+                  undefined,
+                  resolvedBudgetCode
+                );
+                const schemaErrs = validateSerializedTeamCasePayload(
+                  serializedCreate,
+                  TEAM_WORKSPACE_ID,
+                  docId
+                );
+                if (schemaErrs.length > 0) {
+                  console.warn('[Firestore Case_Master schema check]', docId, schemaErrs);
+                }
+                nextMeta = {
+                  hasValidServerCreatedAt: true,
+                  createdByUid: createUid,
+                  createdByEmail: createEmail,
+                  assignedToEmail: createCase.assignedToEmail,
+                  budgetCode: resolvedBudgetCode,
+                  id: docId,
+                  workspaceId: TEAM_WORKSPACE_ID,
+                  keys: Object.keys(serializedCreate)
+                };
+                await setDoc(ref, serializedCreate);
                 return true;
               },
               onSuccess: () => {
+                caseCloudMetaMap.set(docId, nextMeta);
                 caseCreatorMap.set(docId, effectiveCreator);
+                cloudMasterCaseMap.set(docId, effectiveCase);
                 cloudCaseFingerprints.set(docId, effectiveFp);
                 syncedCaseItems.set(docId, effectiveCase);
               }
             });
+
+            // 同步該案件之 Case_Timeline 與 Payment_Reimbursement
+            enqueueCaseChildSyncOps(mergeOps, normalized, resolvedBudgetCode);
           });
+
+          const projectedCasesMap = new Map(initialCases.map((c) => [c.id, c]));
+          reconciled.casesToUpload.forEach((c) => projectedCasesMap.set(sanitizeDocId(c.id), c));
+          const projectedCasesList = Array.from(projectedCasesMap.values());
 
           reconciled.budgetsToUpload.forEach((b) => {
             const docId = sanitizeDocId(b.id);
             const normalized: BudgetItem = { ...b, id: docId };
             const fp = computeBudgetFingerprint(normalized);
+            const existingBudgetMeta = budgetCloudMetaMap.get(docId);
+            let nextBudgetMeta: ExistingCloudBudgetMeta = {
+              hasValidServerCreatedAt: true,
+              id: docId,
+              workspaceId: TEAM_WORKSPACE_ID,
+              keys: Object.keys(serializeTeamBudgetForFirestore(normalized, projectedCasesList))
+            };
             mergeOps.push({
               kind: 'budget',
               id: docId,
-              path: `${wsPrefix}/budgets/${docId}`,
-              opType: OperationType.WRITE,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${docId}`,
+              opType: existingBudgetMeta ? OperationType.UPDATE : OperationType.WRITE,
               apply: (batch) => {
-                batch.set(doc(budgetsCol, docId), serializeTeamBudgetForFirestore(normalized));
+                const ref = doc(budgetsCol, docId);
+                if (existingBudgetMeta) {
+                  const built = buildTeamBudgetUpdatePayload({
+                    budgetItem: normalized,
+                    allCases: projectedCasesList,
+                    existingMeta: existingBudgetMeta,
+                    isAdmin: access.role === 'admin'
+                  });
+                  nextBudgetMeta = built.nextMeta;
+                  batch.update(ref, built.payload);
+                } else {
+                  batch.set(ref, serializeTeamBudgetForFirestore(normalized, projectedCasesList));
+                }
               },
               fallbackRetry: async () => {
                 const ref = doc(budgetsCol, docId);
                 const snap = await getDocServerFirst(ref);
-                const serverCreated =
-                  snap.exists() && isFirestoreTimestamp(snap.data().serverCreatedAt)
-                    ? snap.data().serverCreatedAt
-                    : undefined;
-                if (serverCreated) {
-                  budgetCreatedAtMap.set(docId, serverCreated);
+                if (snap.exists()) {
+                  const snapMeta = extractBudgetCloudMeta(snap.data());
+                  budgetCloudMetaMap.set(docId, snapMeta);
+                  nextBudgetMeta = await updateOrRepairTeamBudgetDoc({
+                    ref,
+                    budgetItem: normalized,
+                    allCases: projectedCasesList,
+                    existingMeta: snapMeta,
+                    isAdmin: access.role === 'admin'
+                  });
+                  return true;
                 }
-                await setDoc(ref, serializeTeamBudgetForFirestore(normalized, serverCreated));
+                await setDoc(ref, serializeTeamBudgetForFirestore(normalized, projectedCasesList));
                 return true;
               },
               onSuccess: () => {
+                budgetCloudMetaMap.set(docId, nextBudgetMeta);
+                cloudBudgetsMap.set(docId, normalized);
                 cloudBudgetFingerprints.set(docId, fp);
                 syncedBudgetItems.set(docId, normalized);
               }
@@ -1746,15 +3167,8 @@ export async function startFirestoreWorkspaceSync(
             });
           }
 
-          const mergedBudgetMap = new Map<string, BudgetItem>(
-            initialBudgets.map((b) => [sanitizeDocId(b.id), b])
-          );
-          syncedBudgetItems.forEach((budgetItem, docId) => {
-            mergedBudgetMap.set(docId, budgetItem);
-          });
-
           finalCases = Array.from(mergedCaseMap.values());
-          finalBudgets = Array.from(mergedBudgetMap.values());
+          finalBudgets = Array.from(cloudBudgetsMap.values());
           mergedLocalCasesCount = syncedCaseItems.size;
 
           if (finalCases.length > 0) {
@@ -1764,7 +3178,7 @@ export async function startFirestoreWorkspaceSync(
             callbacks.onBudgetsSnapshot(finalBudgets);
           }
 
-          if (mergeResult.failedOps.length === 0) {
+          if (mergeResult.failedOps.length === 0 && skippedPermissionItems.length === 0) {
             emitDiagnostics({
               status: 'synced',
               metaInitialized: true,
@@ -1778,7 +3192,13 @@ export async function startFirestoreWorkspaceSync(
           }
         } else {
           if (pendingDirtyIds.size > 0) {
+            const skippedIds = new Set(
+              skippedPermissionItems
+                .filter((item) => item.kind === 'case_edit' || item.kind === 'case_create')
+                .map((item) => item.id)
+            );
             const cleanDirtyIds = Array.from(pendingDirtyIds).filter((dirtyId) => {
+              if (skippedIds.has(dirtyId)) return true;
               const cloudFp = cloudCaseFingerprints.get(dirtyId);
               if (!cloudFp) return false;
               const localMatch = localSnap.cases.find((c) => sanitizeDocId(c.id) === dirtyId);
@@ -1790,16 +3210,36 @@ export async function startFirestoreWorkspaceSync(
           }
           callbacks.onCasesSnapshot(initialCases);
           callbacks.onBudgetsSnapshot(initialBudgets);
+          if (skippedPermissionItems.length === 0) {
+            emitDiagnostics({
+              status: 'synced',
+              metaInitialized: true,
+              cloudCasesCount: initialCases.length,
+              cloudBudgetsCount: initialBudgets.length,
+              lastSuccessAt: new Date().toISOString(),
+              lastError: '',
+              lastErrorOperation: undefined,
+              lastErrorPath: undefined
+            });
+          }
+        }
+
+        if (skippedPermissionItems.length > 0) {
+          const firstSkipped = skippedPermissionItems[0];
+          const skipSummary =
+            skippedPermissionItems.length === 1
+              ? `${firstSkipped.label}（${firstSkipped.reason}）`
+              : `本機另有 ${skippedPermissionItems.length} 筆暫存變更因帳號權限不足未寫入雲端（例如 ${firstSkipped.label}：${firstSkipped.reason}）`;
           emitDiagnostics({
-            status: 'synced',
+            status: 'error',
             metaInitialized: true,
-            cloudCasesCount: initialCases.length,
-            cloudBudgetsCount: initialBudgets.length,
-            lastSuccessAt: new Date().toISOString(),
-            lastError: '',
-            lastErrorOperation: undefined,
-            lastErrorPath: undefined
+            cloudCasesCount: finalCases.length,
+            cloudBudgetsCount: finalBudgets.length,
+            lastError: `Missing or insufficient permissions. ${skipSummary}`,
+            lastErrorOperation: OperationType.WRITE,
+            lastErrorPath: firstSkipped.path
           });
+          callbacks.onSyncError(`帳號權限不足，部分本機暫存無法寫入雲端：${skipSummary}`, false);
         }
 
         if (access.role === 'admin') {
@@ -1811,7 +3251,8 @@ export async function startFirestoreWorkspaceSync(
           casesCount: finalCases.length,
           budgetsCount: finalBudgets.length,
           mergedLocalCases: mergedLocalCasesCount,
-          pendingConsentCount
+          pendingConsentCount,
+          skippedPermissionItems
         });
       }
 
@@ -1824,13 +3265,12 @@ export async function startFirestoreWorkspaceSync(
         void runSerializedPush(pendingSnapshot, { allowDeletes: true });
       }
 
-      // 掛載即時監聽器（雙向同步團隊成員異動）
+      // 掛載即時雙向監聽器：Workspace_Meta, Budget_Master, Case_Master, Case_Timeline, Payment_Reimbursement, presence, Case_History, Permission_Management
       const unsubMeta = onSnapshot(
         metaRef,
         (snap) => {
           if (!snap.exists() || disposed) return;
           const data = snap.data();
-          metaCreatedAt = data.serverCreatedAt;
           const nextMeta: WorkspaceMetaPayload = {
             sheetUrl: typeof data.sheetUrl === 'string' ? data.sheetUrl : '',
             lastDriveSyncAt:
@@ -1846,14 +3286,16 @@ export async function startFirestoreWorkspaceSync(
             sharedDriveOwnerEmail:
               typeof data.sharedDriveOwnerEmail === 'string'
                 ? data.sharedDriveOwnerEmail
-                : ''
+                : '',
+            sharedYearFolderIds: sanitizeSharedYearFolderIds(data.sharedYearFolderIds)
           };
           if (
             nextMeta.sheetUrl !== cloudMetaSnapshot.sheetUrl ||
             nextMeta.lastDriveSyncAt !== cloudMetaSnapshot.lastDriveSyncAt ||
             nextMeta.sharedDriveRootFolderId !== cloudMetaSnapshot.sharedDriveRootFolderId ||
             nextMeta.sharedDriveRootFolderUrl !== cloudMetaSnapshot.sharedDriveRootFolderUrl ||
-            nextMeta.sharedDriveOwnerEmail !== cloudMetaSnapshot.sharedDriveOwnerEmail
+            nextMeta.sharedDriveOwnerEmail !== cloudMetaSnapshot.sharedDriveOwnerEmail ||
+            !areYearFolderMapsEqual(nextMeta.sharedYearFolderIds, cloudMetaSnapshot.sharedYearFolderIds)
           ) {
             cloudMetaSnapshot = nextMeta;
             callbacks.onMetaSnapshot(nextMeta);
@@ -1861,7 +3303,7 @@ export async function startFirestoreWorkspaceSync(
         },
         (err) => {
           try {
-            notifyError(err, OperationType.GET, `${wsPrefix}/meta/workspace`);
+            notifyError(err, OperationType.GET, `${wsPrefix}/${TEAM_COLLECTIONS.META}/workspace`);
           } catch {
             // logged & notified
           }
@@ -1872,89 +3314,178 @@ export async function startFirestoreWorkspaceSync(
         query(casesCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)),
         (snap) => {
           if (disposed || snap.metadata.hasPendingWrites) return;
-          const nextCases: ProcurementCase[] = [];
           const nextIds = new Set<string>();
-          let changedFromKnown = snap.size !== cloudCaseFingerprints.size;
+          let changedFromKnown = snap.size !== cloudMasterCaseMap.size;
 
           snap.forEach((d) => {
-            const data = d.data();
-            if (isFirestoreTimestamp(data.serverCreatedAt)) {
-              caseCreatedAtMap.set(d.id, data.serverCreatedAt);
-            }
+            const data = d.data() as Record<string, unknown>;
+            const meta = extractCaseCloudMeta(data);
+            caseCloudMetaMap.set(d.id, meta);
             caseCreatorMap.set(d.id, {
-              createdByUid:
-                typeof data.createdByUid === 'string' && data.createdByUid.trim()
-                  ? data.createdByUid.trim()
-                  : undefined,
-              createdByEmail:
-                typeof data.createdByEmail === 'string' && data.createdByEmail.trim()
-                  ? data.createdByEmail.trim()
-                  : undefined,
-              assignedToEmail:
-                typeof data.assignedToEmail === 'string' && data.assignedToEmail.trim()
-                  ? data.assignedToEmail.trim()
-                  : undefined
+              createdByUid: meta.createdByUid,
+              createdByEmail: meta.createdByEmail,
+              assignedToEmail: meta.assignedToEmail
             });
-            const clean = stripFirestoreSystemFields(data) as ProcurementCase;
+            const clean = {
+              ...(stripFirestoreSystemFields(data) as unknown as ProcurementCase),
+              id: d.id
+            };
+            const prevMaster = cloudMasterCaseMap.get(d.id);
+            cloudMasterCaseMap.set(d.id, clean);
             const fp = computeCaseFingerprint(clean);
-            if (cloudCaseFingerprints.get(d.id) !== fp) {
+            if (!prevMaster || cloudCaseFingerprints.get(d.id) !== fp) {
               changedFromKnown = true;
             }
-            cloudCaseFingerprints.set(d.id, fp);
             nextIds.add(d.id);
-            nextCases.push(clean);
           });
 
-          for (const oldId of Array.from(cloudCaseFingerprints.keys())) {
+          for (const oldId of Array.from(cloudMasterCaseMap.keys())) {
             if (!nextIds.has(oldId)) {
+              cloudMasterCaseMap.delete(oldId);
               cloudCaseFingerprints.delete(oldId);
-              caseCreatedAtMap.delete(oldId);
               caseCreatorMap.delete(oldId);
+              caseCloudMetaMap.delete(oldId);
               changedFromKnown = true;
             }
           }
 
           if (changedFromKnown) {
-            emitDiagnostics({
-              cloudCasesCount: nextCases.length,
-              lastSuccessAt: new Date().toISOString()
+            getStitchedCloudCases().forEach((c) => {
+              cloudCaseFingerprints.set(c.id, computeCaseFingerprint(c));
             });
-
-            // 若本機尚有未完成提交之修改，避免背景 onSnapshot 將剛儲存的指派／階段推進覆寫回舊值
-            const pendingDirtyIds = loadPendingDirtyCaseIds();
-            if (pendingDirtyIds.size > 0 || inFlightDirtyCaseIds.size > 0) {
-              const localById = new Map(
-                getLocalSnapshot().cases.map((c) => [sanitizeDocId(c.id), c])
-              );
-              const mergedNextMap = new Map<string, ProcurementCase>();
-              nextCases.forEach((c) => {
-                const docId = sanitizeDocId(c.id);
-                if (
-                  (pendingDirtyIds.has(docId) || inFlightDirtyCaseIds.has(docId)) &&
-                  localById.has(docId)
-                ) {
-                  mergedNextMap.set(docId, { ...localById.get(docId)!, id: docId });
-                } else {
-                  mergedNextMap.set(docId, c);
-                }
-              });
-              localById.forEach((localCase, docId) => {
-                if (
-                  (pendingDirtyIds.has(docId) || inFlightDirtyCaseIds.has(docId)) &&
-                  !mergedNextMap.has(docId)
-                ) {
-                  mergedNextMap.set(docId, { ...localCase, id: docId });
-                }
-              });
-              callbacks.onCasesSnapshot(Array.from(mergedNextMap.values()));
-            } else {
-              callbacks.onCasesSnapshot(nextCases);
-            }
+            scheduleEmitStitchedCases();
           }
         },
         (err) => {
           try {
-            notifyError(err, OperationType.LIST, `${wsPrefix}/cases`);
+            notifyError(err, OperationType.LIST, `${wsPrefix}/${TEAM_COLLECTIONS.CASES}`);
+          } catch {
+            // logged & notified
+          }
+        }
+      );
+
+      const unsubTimeline = onSnapshot(
+        query(timelineCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)),
+        (snap) => {
+          if (disposed || snap.metadata.hasPendingWrites) return;
+          const nextDocIds = new Set<string>();
+          const nextTimelineByCase = new Map<string, Map<string, TimelineNode>>();
+          const nextDocIdsByCase = new Map<string, Set<string>>();
+          let changed = snap.size !== timelineCloudMetaMap.size;
+
+          snap.forEach((d) => {
+            const data = d.data() as Record<string, unknown>;
+            const meta = extractChildCloudMeta(data);
+            timelineCloudMetaMap.set(d.id, meta);
+            nextDocIds.add(d.id);
+            const caseId = sanitizeDocId(String(data.caseId || ''));
+            if (!caseId) return;
+            const node = docDataToTimelineNode(data);
+            if (!nextTimelineByCase.has(caseId)) nextTimelineByCase.set(caseId, new Map());
+            nextTimelineByCase.get(caseId)!.set(node.code, node);
+            if (!nextDocIdsByCase.has(caseId)) nextDocIdsByCase.set(caseId, new Set());
+            nextDocIdsByCase.get(caseId)!.add(d.id);
+
+            const master = cloudMasterCaseMap.get(caseId);
+            const fp = master
+              ? computeTimelineChildFingerprint(master, node)
+              : JSON.stringify(node);
+            if (cloudTimelineFingerprints.get(d.id) !== fp) {
+              changed = true;
+            }
+            cloudTimelineFingerprints.set(d.id, fp);
+          });
+
+          for (const oldId of Array.from(timelineCloudMetaMap.keys())) {
+            if (!nextDocIds.has(oldId)) {
+              timelineCloudMetaMap.delete(oldId);
+              cloudTimelineFingerprints.delete(oldId);
+              changed = true;
+            }
+          }
+
+          cloudTimelineByCaseMap.clear();
+          nextTimelineByCase.forEach((m, cid) => cloudTimelineByCaseMap.set(cid, m));
+          cloudTimelineDocIdsByCase.clear();
+          nextDocIdsByCase.forEach((s, cid) => cloudTimelineDocIdsByCase.set(cid, s));
+
+          if (changed) {
+            getStitchedCloudCases().forEach((c) => {
+              cloudCaseFingerprints.set(c.id, computeCaseFingerprint(c));
+            });
+            scheduleEmitStitchedCases();
+          }
+        },
+        (err) => {
+          try {
+            notifyError(err, OperationType.LIST, `${wsPrefix}/${TEAM_COLLECTIONS.TIMELINE}`);
+          } catch {
+            // logged & notified
+          }
+        }
+      );
+
+      const unsubPayments = onSnapshot(
+        query(paymentsCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)),
+        (snap) => {
+          if (disposed || snap.metadata.hasPendingWrites) return;
+          const nextDocIds = new Set<string>();
+          const nextPaymentsByCase = new Map<string, Map<string, PerformancePaymentInstallment>>();
+          const nextDocIdsByCase = new Map<string, Set<string>>();
+          let changed = snap.size !== paymentCloudMetaMap.size;
+
+          snap.forEach((d) => {
+            const data = d.data() as Record<string, unknown>;
+            const meta = extractChildCloudMeta(data);
+            paymentCloudMetaMap.set(d.id, meta);
+            nextDocIds.add(d.id);
+            const caseId = sanitizeDocId(String(data.caseId || ''));
+            if (!caseId) return;
+            const inst = docDataToPaymentInstallment(data);
+            if (!nextPaymentsByCase.has(caseId)) nextPaymentsByCase.set(caseId, new Map());
+            nextPaymentsByCase.get(caseId)!.set(inst.id, inst);
+            if (!nextDocIdsByCase.has(caseId)) nextDocIdsByCase.set(caseId, new Set());
+            nextDocIdsByCase.get(caseId)!.add(d.id);
+
+            const master = cloudMasterCaseMap.get(caseId);
+            const resolvedBudgetCode = master
+              ? (master.budgetItemId
+                  ? cloudBudgetsMap.get(sanitizeDocId(master.budgetItemId))?.budgetCode
+                  : undefined) || master.budgetCode
+              : undefined;
+            const fp = master
+              ? computePaymentChildFingerprint(master, inst, resolvedBudgetCode)
+              : JSON.stringify(inst);
+            if (cloudPaymentFingerprints.get(d.id) !== fp) {
+              changed = true;
+            }
+            cloudPaymentFingerprints.set(d.id, fp);
+          });
+
+          for (const oldId of Array.from(paymentCloudMetaMap.keys())) {
+            if (!nextDocIds.has(oldId)) {
+              paymentCloudMetaMap.delete(oldId);
+              cloudPaymentFingerprints.delete(oldId);
+              changed = true;
+            }
+          }
+
+          cloudPaymentsByCaseMap.clear();
+          nextPaymentsByCase.forEach((m, cid) => cloudPaymentsByCaseMap.set(cid, m));
+          cloudPaymentDocIdsByCase.clear();
+          nextDocIdsByCase.forEach((s, cid) => cloudPaymentDocIdsByCase.set(cid, s));
+
+          if (changed) {
+            getStitchedCloudCases().forEach((c) => {
+              cloudCaseFingerprints.set(c.id, computeCaseFingerprint(c));
+            });
+            scheduleEmitStitchedCases();
+          }
+        },
+        (err) => {
+          try {
+            notifyError(err, OperationType.LIST, `${wsPrefix}/${TEAM_COLLECTIONS.PAYMENTS}`);
           } catch {
             // logged & notified
           }
@@ -1970,11 +3501,14 @@ export async function startFirestoreWorkspaceSync(
           let changedFromKnown = snap.size !== cloudBudgetFingerprints.size;
 
           snap.forEach((d) => {
-            const data = d.data();
-            if (isFirestoreTimestamp(data.serverCreatedAt)) {
-              budgetCreatedAtMap.set(d.id, data.serverCreatedAt);
-            }
-            const clean = stripFirestoreSystemFields(data) as BudgetItem;
+            const data = d.data() as Record<string, unknown>;
+            const bMeta = extractBudgetCloudMeta(data);
+            budgetCloudMetaMap.set(d.id, bMeta);
+            const clean = {
+              ...(stripFirestoreSystemFields(data) as unknown as BudgetItem),
+              id: d.id
+            };
+            cloudBudgetsMap.set(d.id, clean);
             const fp = computeBudgetFingerprint(clean);
             if (cloudBudgetFingerprints.get(d.id) !== fp) {
               changedFromKnown = true;
@@ -1987,7 +3521,9 @@ export async function startFirestoreWorkspaceSync(
           for (const oldId of Array.from(cloudBudgetFingerprints.keys())) {
             if (!nextIds.has(oldId)) {
               cloudBudgetFingerprints.delete(oldId);
-              budgetCreatedAtMap.delete(oldId);
+              cloudBudgetRollupFingerprints.delete(oldId);
+              budgetCloudMetaMap.delete(oldId);
+              cloudBudgetsMap.delete(oldId);
               changedFromKnown = true;
             }
           }
@@ -1997,12 +3533,40 @@ export async function startFirestoreWorkspaceSync(
               cloudBudgetsCount: nextBudgets.length,
               lastSuccessAt: new Date().toISOString()
             });
-            callbacks.onBudgetsSnapshot(nextBudgets);
+            const pendingDirtyBudgetIds = loadPendingDirtyBudgetIds();
+            const pendingDeletedBudgetIds = loadPendingDeletedBudgetIds();
+            if (pendingDirtyBudgetIds.size > 0 || pendingDeletedBudgetIds.size > 0) {
+              const localBudgetMap = new Map(
+                getLocalSnapshot().budgets.map((b) => [sanitizeDocId(b.id), b])
+              );
+              const mergedBudgetMap = new Map<string, BudgetItem>();
+              nextBudgets.forEach((b) => {
+                const docId = sanitizeDocId(b.id);
+                if (pendingDeletedBudgetIds.has(docId)) return;
+                if (pendingDirtyBudgetIds.has(docId) && localBudgetMap.has(docId)) {
+                  mergedBudgetMap.set(docId, { ...localBudgetMap.get(docId)!, id: docId });
+                } else {
+                  mergedBudgetMap.set(docId, b);
+                }
+              });
+              localBudgetMap.forEach((localB, docId) => {
+                if (
+                  !pendingDeletedBudgetIds.has(docId) &&
+                  pendingDirtyBudgetIds.has(docId) &&
+                  !mergedBudgetMap.has(docId)
+                ) {
+                  mergedBudgetMap.set(docId, { ...localB, id: docId });
+                }
+              });
+              callbacks.onBudgetsSnapshot(Array.from(mergedBudgetMap.values()));
+            } else {
+              callbacks.onBudgetsSnapshot(nextBudgets);
+            }
           }
         },
         (err) => {
           try {
-            notifyError(err, OperationType.LIST, `${wsPrefix}/budgets`);
+            notifyError(err, OperationType.LIST, `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}`);
           } catch {
             // logged & notified
           }
@@ -2022,16 +3586,15 @@ export async function startFirestoreWorkspaceSync(
         },
         (err) => {
           try {
-            handleFirestoreError(err, OperationType.LIST, `${wsPrefix}/presence`);
+            handleFirestoreError(err, OperationType.LIST, `${wsPrefix}/${TEAM_COLLECTIONS.PRESENCE}`);
           } catch {
             // logged
           }
         }
       );
 
-      unsubs.push(unsubMeta, unsubCases, unsubBudgets, unsubPresence);
+      unsubs.push(unsubMeta, unsubCases, unsubTimeline, unsubPayments, unsubBudgets, unsubPresence);
 
-      // 啟動即時協作心跳與定時清除逾時連線者
       void writePresenceInternal(latestPresenceActivity);
       if (!presenceTimer) {
         presenceTimer = setInterval(() => {
@@ -2070,7 +3633,7 @@ export async function startFirestoreWorkspaceSync(
           },
           (err) => {
             try {
-              notifyError(err, OperationType.LIST, `${wsPrefix}/caseHistory`);
+              notifyError(err, OperationType.LIST, `${wsPrefix}/${TEAM_COLLECTIONS.HISTORY}`);
             } catch {
               // logged & notified
             }
@@ -2094,7 +3657,7 @@ export async function startFirestoreWorkspaceSync(
           },
           (err) => {
             try {
-              notifyError(err, OperationType.LIST, `${wsPrefix}/members`);
+              notifyError(err, OperationType.LIST, `${wsPrefix}/${TEAM_COLLECTIONS.MEMBERS}`);
             } catch {
               // logged & notified
             }
@@ -2102,20 +3665,226 @@ export async function startFirestoreWorkspaceSync(
         );
 
         unsubs.push(unsubHistory, unsubMembers);
+      } else {
+        if (access.member) {
+          callbacks.onMembersSnapshot([access.member]);
+        }
+        const unsubMyMember = onSnapshot(
+          myMemberRef,
+          (snap) => {
+            if (disposed) return;
+            if (snap.exists()) {
+              const memberDoc = stripFirestoreSystemFields(snap.data()) as WorkspaceMember;
+              callbacks.onMembersSnapshot([memberDoc]);
+            }
+          },
+          () => {
+            // non-blocking self-member watch
+          }
+        );
+        unsubs.push(unsubMyMember);
       }
+      void metaSeededForAdmin;
     } catch (err) {
       try {
-        notifyError(err, OperationType.GET, `${wsPrefix}/meta/workspace`);
+        notifyError(err, OperationType.GET, `${wsPrefix}/${TEAM_COLLECTIONS.META}/workspace`);
       } catch {
         // logged & notified
       }
     } finally {
       isHydratingWorkspaceData = false;
     }
+
+    /** 將單一案件對應之 Case_Timeline (22節點) 與 Payment_Reimbursement (分期) 差量加入批次 */
+    function enqueueCaseChildSyncOps(
+      ops: SyncWriteOp[],
+      c: ProcurementCase,
+      resolvedBudgetCode?: string
+    ) {
+      const docId = sanitizeDocId(c.id);
+      const isAdmin = access.role === 'admin';
+      const perms = access.permissions;
+      const canEditCaseNodes = canUserEditCase(access, c);
+      const canEditCaseBilling = canEditCaseNodes || canUserEditBilling(access, c);
+
+      if (canEditCaseNodes) {
+        (c.nodes || []).forEach((node) => {
+          const tlId = makeNormalizedChildDocId(docId, node.code);
+          const fp = computeTimelineChildFingerprint(c, node);
+          if (cloudTimelineFingerprints.get(tlId) === fp) return;
+
+          const existingTlMeta = timelineCloudMetaMap.get(tlId);
+          let nextTlMeta: ExistingCloudChildMeta = {
+            hasValidServerCreatedAt: true,
+            id: tlId,
+            workspaceId: TEAM_WORKSPACE_ID,
+            caseId: docId,
+            code: node.code,
+            keys: Object.keys(serializeCaseTimelineNodeForFirestore(c, node))
+          };
+          ops.push({
+            kind: 'timeline',
+            id: tlId,
+            parentCaseId: docId,
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.TIMELINE}/${tlId}`,
+            opType: existingTlMeta ? OperationType.UPDATE : OperationType.WRITE,
+            opFingerprint: fp,
+            apply: (batch) => {
+              const ref = doc(timelineCol, tlId);
+              if (existingTlMeta) {
+                const built = buildCaseTimelineUpdatePayload({
+                  caseItem: c,
+                  node,
+                  existingMeta: existingTlMeta,
+                  isAdmin
+                });
+                nextTlMeta = built.nextMeta;
+                batch.update(ref, built.payload);
+              } else {
+                batch.set(ref, serializeCaseTimelineNodeForFirestore(c, node));
+              }
+            },
+            fallbackRetry: async () => {
+              const ref = doc(timelineCol, tlId);
+              const snap = await getDocServerFirst(ref);
+              if (snap.exists()) {
+                const snapMeta = extractChildCloudMeta(snap.data());
+                timelineCloudMetaMap.set(tlId, snapMeta);
+                nextTlMeta = await updateOrRepairCaseTimelineDoc({
+                  ref,
+                  caseItem: c,
+                  node,
+                  existingMeta: snapMeta,
+                  isAdmin
+                });
+                return true;
+              }
+              await setDoc(ref, serializeCaseTimelineNodeForFirestore(c, node));
+              return true;
+            },
+            onSuccess: () => {
+              timelineCloudMetaMap.set(tlId, nextTlMeta);
+              cloudTimelineFingerprints.set(tlId, fp);
+              if (!cloudTimelineByCaseMap.has(docId)) {
+                cloudTimelineByCaseMap.set(docId, new Map());
+              }
+              cloudTimelineByCaseMap.get(docId)!.set(node.code, node);
+              if (!cloudTimelineDocIdsByCase.has(docId)) {
+                cloudTimelineDocIdsByCase.set(docId, new Set());
+              }
+              cloudTimelineDocIdsByCase.get(docId)!.add(tlId);
+            }
+          });
+        });
+      }
+
+      if (canEditCaseBilling) {
+        const nextPayIds = new Set<string>();
+        (c.installments || []).forEach((inst) => {
+          const payId = makeNormalizedChildDocId(docId, inst.id);
+          nextPayIds.add(payId);
+          const fp = computePaymentChildFingerprint(c, inst, resolvedBudgetCode);
+          if (cloudPaymentFingerprints.get(payId) === fp) return;
+
+          const existingPayMeta = paymentCloudMetaMap.get(payId);
+          let nextPayMeta: ExistingCloudChildMeta = {
+            hasValidServerCreatedAt: true,
+            id: payId,
+            workspaceId: TEAM_WORKSPACE_ID,
+            caseId: docId,
+            keys: Object.keys(serializePaymentReimbursementForFirestore(c, inst, resolvedBudgetCode))
+          };
+          ops.push({
+            kind: 'payment',
+            id: payId,
+            parentCaseId: docId,
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.PAYMENTS}/${payId}`,
+            opType: existingPayMeta ? OperationType.UPDATE : OperationType.WRITE,
+            opFingerprint: fp,
+            apply: (batch) => {
+              const ref = doc(paymentsCol, payId);
+              if (existingPayMeta) {
+                const built = buildPaymentReimbursementUpdatePayload({
+                  caseItem: c,
+                  installment: inst,
+                  resolvedBudgetCode,
+                  existingMeta: existingPayMeta,
+                  isAdmin
+                });
+                nextPayMeta = built.nextMeta;
+                batch.update(ref, built.payload);
+              } else {
+                batch.set(
+                  ref,
+                  serializePaymentReimbursementForFirestore(c, inst, resolvedBudgetCode)
+                );
+              }
+            },
+            fallbackRetry: async () => {
+              const ref = doc(paymentsCol, payId);
+              const snap = await getDocServerFirst(ref);
+              if (snap.exists()) {
+                const snapMeta = extractChildCloudMeta(snap.data());
+                paymentCloudMetaMap.set(payId, snapMeta);
+                nextPayMeta = await updateOrRepairPaymentReimbursementDoc({
+                  ref,
+                  caseItem: c,
+                  installment: inst,
+                  resolvedBudgetCode,
+                  existingMeta: snapMeta,
+                  isAdmin
+                });
+                return true;
+              }
+              await setDoc(
+                ref,
+                serializePaymentReimbursementForFirestore(c, inst, resolvedBudgetCode)
+              );
+              return true;
+            },
+            onSuccess: () => {
+              paymentCloudMetaMap.set(payId, nextPayMeta);
+              cloudPaymentFingerprints.set(payId, fp);
+              if (!cloudPaymentsByCaseMap.has(docId)) {
+                cloudPaymentsByCaseMap.set(docId, new Map());
+              }
+              cloudPaymentsByCaseMap.get(docId)!.set(inst.id, inst);
+              if (!cloudPaymentDocIdsByCase.has(docId)) {
+                cloudPaymentDocIdsByCase.set(docId, new Set());
+              }
+              cloudPaymentDocIdsByCase.get(docId)!.add(payId);
+            }
+          });
+        });
+
+        // 清除重新產生排程後不再存在之舊分期文件
+        const oldPayDocIds = cloudPaymentDocIdsByCase.get(docId);
+        if (oldPayDocIds && (isAdmin || perms.canManageBilling || perms.canEditAllCases || perms.canDeleteCase)) {
+          oldPayDocIds.forEach((oldPayId) => {
+            if (nextPayIds.has(oldPayId)) return;
+            ops.push({
+              kind: 'delete_payment',
+              id: oldPayId,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.PAYMENTS}/${oldPayId}`,
+              opType: OperationType.DELETE,
+              apply: (batch) => batch.delete(doc(paymentsCol, oldPayId)),
+              onSuccess: () => {
+                paymentCloudMetaMap.delete(oldPayId);
+                cloudPaymentFingerprints.delete(oldPayId);
+                cloudPaymentDocIdsByCase.get(docId)?.delete(oldPayId);
+              }
+            });
+          });
+        }
+      }
+    }
   };
 
   try {
-    const myMemberSnap = await getDocServerFirst(myMemberRef);
+    const [permSnap, legacySnap] = await Promise.all([
+      getDocServerFirst(myMemberRef).catch(() => null),
+      getDocServerFirst(legacyMyMemberRef).catch(() => null)
+    ]);
     if (disposed) {
       return {
         pushDiff: async () => ({
@@ -2141,82 +3910,401 @@ export async function startFirestoreWorkspaceSync(
           error: '同步階段已結束'
         }),
         updatePresence: async () => {},
+        getCloudCaseCount: () => 0,
         dispose: () => {}
       };
     }
 
-    let initialMemberDoc: WorkspaceMember | null = myMemberSnap.exists()
-      ? (stripFirestoreSystemFields(myMemberSnap.data()) as WorkspaceMember)
+    let latestPermMemberDoc: WorkspaceMember | null = permSnap?.exists()
+      ? (stripFirestoreSystemFields(permSnap.data()) as WorkspaceMember)
+      : null;
+    let latestLegacyMemberDoc: WorkspaceMember | null = legacySnap?.exists()
+      ? (stripFirestoreSystemFields(legacySnap.data()) as WorkspaceMember)
       : null;
 
-    if (userEmail === BOOTSTRAP_ADMIN_EMAIL && user.emailVerified && !initialMemberDoc) {
-      const adminDoc = createBootstrapAdminMember(user);
-      await setDoc(myMemberRef, serializeTeamMemberForFirestore(adminDoc));
-      initialMemberDoc = adminDoc;
+    if (userEmail === BOOTSTRAP_ADMIN_EMAIL && user.emailVerified) {
+      if (!latestPermMemberDoc) {
+        const adminDoc = latestLegacyMemberDoc || createBootstrapAdminMember(user);
+        await setDoc(myMemberRef, serializeTeamMemberForFirestore(adminDoc));
+        latestPermMemberDoc = adminDoc;
+      }
     }
 
-    currentAccess = resolveWorkspaceAccess(user, initialMemberDoc);
-    callbacks.onAccessStateChanged(currentAccess);
-    emitDiagnostics({
-      accessStatus: currentAccess.status,
-      accessRole: currentAccess.role
-    });
+    const recomputeMemberAccess = (shouldHydrateIfAuthorized: boolean) => {
+      const effectiveMember = latestPermMemberDoc || latestLegacyMemberDoc;
+      const nextAccess = resolveWorkspaceAccess(user, effectiveMember);
+      if (
+        nextAccess.role !== currentAccess.role ||
+        nextAccess.status !== currentAccess.status
+      ) {
+        blockedPermissionOps.clear();
+        ignoredNonCriticalPaths.clear();
+      }
+      currentAccess = nextAccess;
+      callbacks.onAccessStateChanged(nextAccess);
+      emitDiagnostics({
+        accessStatus: nextAccess.status,
+        accessRole: nextAccess.role
+      });
+      if (shouldHydrateIfAuthorized && nextAccess.status === 'authorized' && !hasHydratedWorkspaceData) {
+        void attachWorkspaceListeners(nextAccess);
+      }
+    };
 
-    // 持續監聽本人權限檔案變更（若管理員事後授權或調整角色，立即自動生效）
+    recomputeMemberAccess(false);
+
     const unsubMyMember = onSnapshot(
       myMemberRef,
       (snap) => {
         if (disposed) return;
-        const memberData = snap.exists()
+        latestPermMemberDoc = snap.exists()
           ? (stripFirestoreSystemFields(snap.data()) as WorkspaceMember)
           : null;
-        const nextAccess = resolveWorkspaceAccess(user, memberData);
-        if (
-          nextAccess.role !== currentAccess.role ||
-          nextAccess.status !== currentAccess.status
-        ) {
-          blockedPermissionOps.clear();
-        }
-        currentAccess = nextAccess;
-        callbacks.onAccessStateChanged(nextAccess);
-        emitDiagnostics({
-          accessStatus: nextAccess.status,
-          accessRole: nextAccess.role
-        });
-
-        if (nextAccess.status === 'authorized' && !hasHydratedWorkspaceData) {
-          void attachWorkspaceListeners(nextAccess);
-        }
+        recomputeMemberAccess(true);
       },
       (err) => {
         try {
-          notifyError(err, OperationType.GET, `${wsPrefix}/members/${memberKey}`);
+          notifyError(err, OperationType.GET, `${wsPrefix}/${TEAM_COLLECTIONS.MEMBERS}/${memberKey}`);
         } catch {
           // logged & notified
         }
       }
     );
-    unsubs.push(unsubMyMember);
+    const unsubLegacyMyMember = onSnapshot(
+      legacyMyMemberRef,
+      (snap) => {
+        if (disposed) return;
+        latestLegacyMemberDoc = snap.exists()
+          ? (stripFirestoreSystemFields(snap.data()) as WorkspaceMember)
+          : null;
+        if (!latestPermMemberDoc) {
+          recomputeMemberAccess(true);
+        }
+      },
+      () => {
+        // legacy fallback member doc is optional
+      }
+    );
+    unsubs.push(unsubMyMember, unsubLegacyMyMember);
 
     if (currentAccess.status === 'authorized') {
       await attachWorkspaceListeners(currentAccess);
     }
   } catch (err) {
     try {
-      notifyError(err, OperationType.GET, `${wsPrefix}/members/${memberKey}`);
+      notifyError(err, OperationType.GET, `${wsPrefix}/${TEAM_COLLECTIONS.MEMBERS}/${memberKey}`);
     } catch {
       // logged & notified
     }
   }
 
+  /** 將單一案件對應之 Case_Timeline 與 Payment_Reimbursement 子文件異動加入 ops（共用邏輯） */
+  const enqueueChildSyncOpsForCase = (
+    ops: SyncWriteOp[],
+    c: ProcurementCase,
+    resolvedBudgetCode?: string
+  ) => {
+    const docId = sanitizeDocId(c.id);
+    const isAdmin = currentAccess.role === 'admin';
+    const perms = currentAccess.permissions;
+    const canEditCaseNodes = canUserEditCase(currentAccess, c);
+    const canEditCaseBilling = canEditCaseNodes || canUserEditBilling(currentAccess, c);
+
+    if (canEditCaseNodes) {
+      (c.nodes || []).forEach((node) => {
+        const tlId = makeNormalizedChildDocId(docId, node.code);
+        const fp = computeTimelineChildFingerprint(c, node);
+        if (cloudTimelineFingerprints.get(tlId) === fp) return;
+
+        const existingTlMeta = timelineCloudMetaMap.get(tlId);
+        let nextTlMeta: ExistingCloudChildMeta = {
+          hasValidServerCreatedAt: true,
+          id: tlId,
+          workspaceId: TEAM_WORKSPACE_ID,
+          caseId: docId,
+          code: node.code,
+          keys: Object.keys(serializeCaseTimelineNodeForFirestore(c, node))
+        };
+        ops.push({
+          kind: 'timeline',
+          id: tlId,
+          parentCaseId: docId,
+          path: `${wsPrefix}/${TEAM_COLLECTIONS.TIMELINE}/${tlId}`,
+          opType: existingTlMeta ? OperationType.UPDATE : OperationType.WRITE,
+          opFingerprint: fp,
+          apply: (batch) => {
+            const ref = doc(timelineCol, tlId);
+            if (existingTlMeta) {
+              const built = buildCaseTimelineUpdatePayload({
+                caseItem: c,
+                node,
+                existingMeta: existingTlMeta,
+                isAdmin
+              });
+              nextTlMeta = built.nextMeta;
+              batch.update(ref, built.payload);
+            } else {
+              batch.set(ref, serializeCaseTimelineNodeForFirestore(c, node));
+            }
+          },
+          fallbackRetry: async () => {
+            const ref = doc(timelineCol, tlId);
+            const snap = await getDocServerFirst(ref);
+            if (snap.exists()) {
+              const snapMeta = extractChildCloudMeta(snap.data());
+              timelineCloudMetaMap.set(tlId, snapMeta);
+              nextTlMeta = await updateOrRepairCaseTimelineDoc({
+                ref,
+                caseItem: c,
+                node,
+                existingMeta: snapMeta,
+                isAdmin
+              });
+              return true;
+            }
+            await setDoc(ref, serializeCaseTimelineNodeForFirestore(c, node));
+            return true;
+          },
+          onSuccess: () => {
+            timelineCloudMetaMap.set(tlId, nextTlMeta);
+            cloudTimelineFingerprints.set(tlId, fp);
+            if (!cloudTimelineByCaseMap.has(docId)) {
+              cloudTimelineByCaseMap.set(docId, new Map());
+            }
+            cloudTimelineByCaseMap.get(docId)!.set(node.code, node);
+            if (!cloudTimelineDocIdsByCase.has(docId)) {
+              cloudTimelineDocIdsByCase.set(docId, new Set());
+            }
+            cloudTimelineDocIdsByCase.get(docId)!.add(tlId);
+          }
+        });
+      });
+    }
+
+    if (canEditCaseBilling) {
+      const nextPayIds = new Set<string>();
+      (c.installments || []).forEach((inst) => {
+        const payId = makeNormalizedChildDocId(docId, inst.id);
+        nextPayIds.add(payId);
+        const fp = computePaymentChildFingerprint(c, inst, resolvedBudgetCode);
+        if (cloudPaymentFingerprints.get(payId) === fp) return;
+
+        const existingPayMeta = paymentCloudMetaMap.get(payId);
+        let nextPayMeta: ExistingCloudChildMeta = {
+          hasValidServerCreatedAt: true,
+          id: payId,
+          workspaceId: TEAM_WORKSPACE_ID,
+          caseId: docId,
+          keys: Object.keys(serializePaymentReimbursementForFirestore(c, inst, resolvedBudgetCode))
+        };
+        ops.push({
+          kind: 'payment',
+          id: payId,
+          parentCaseId: docId,
+          path: `${wsPrefix}/${TEAM_COLLECTIONS.PAYMENTS}/${payId}`,
+          opType: existingPayMeta ? OperationType.UPDATE : OperationType.WRITE,
+          opFingerprint: fp,
+          apply: (batch) => {
+            const ref = doc(paymentsCol, payId);
+            if (existingPayMeta) {
+              const built = buildPaymentReimbursementUpdatePayload({
+                caseItem: c,
+                installment: inst,
+                resolvedBudgetCode,
+                existingMeta: existingPayMeta,
+                isAdmin
+              });
+              nextPayMeta = built.nextMeta;
+              batch.update(ref, built.payload);
+            } else {
+              batch.set(
+                ref,
+                serializePaymentReimbursementForFirestore(c, inst, resolvedBudgetCode)
+              );
+            }
+          },
+          fallbackRetry: async () => {
+            const ref = doc(paymentsCol, payId);
+            const snap = await getDocServerFirst(ref);
+            if (snap.exists()) {
+              const snapMeta = extractChildCloudMeta(snap.data());
+              paymentCloudMetaMap.set(payId, snapMeta);
+              nextPayMeta = await updateOrRepairPaymentReimbursementDoc({
+                ref,
+                caseItem: c,
+                installment: inst,
+                resolvedBudgetCode,
+                existingMeta: snapMeta,
+                isAdmin
+              });
+              return true;
+            }
+            await setDoc(
+              ref,
+              serializePaymentReimbursementForFirestore(c, inst, resolvedBudgetCode)
+            );
+            return true;
+          },
+          onSuccess: () => {
+            paymentCloudMetaMap.set(payId, nextPayMeta);
+            cloudPaymentFingerprints.set(payId, fp);
+            if (!cloudPaymentsByCaseMap.has(docId)) {
+              cloudPaymentsByCaseMap.set(docId, new Map());
+            }
+            cloudPaymentsByCaseMap.get(docId)!.set(inst.id, inst);
+            if (!cloudPaymentDocIdsByCase.has(docId)) {
+              cloudPaymentDocIdsByCase.set(docId, new Set());
+            }
+            cloudPaymentDocIdsByCase.get(docId)!.add(payId);
+          }
+        });
+      });
+
+      const oldPayDocIds = cloudPaymentDocIdsByCase.get(docId);
+      if (
+        oldPayDocIds &&
+        (isAdmin || perms.canManageBilling || perms.canEditAllCases || perms.canDeleteCase)
+      ) {
+        oldPayDocIds.forEach((oldPayId) => {
+          if (nextPayIds.has(oldPayId)) return;
+          ops.push({
+            kind: 'delete_payment',
+            id: oldPayId,
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.PAYMENTS}/${oldPayId}`,
+            opType: OperationType.DELETE,
+            apply: (batch) => batch.delete(doc(paymentsCol, oldPayId)),
+            onSuccess: () => {
+              paymentCloudMetaMap.delete(oldPayId);
+              cloudPaymentFingerprints.delete(oldPayId);
+              cloudPaymentDocIdsByCase.get(docId)?.delete(oldPayId);
+            }
+          });
+        });
+      }
+    }
+  };
+
+  const enqueueDashboardAndBudgetRollupOps = (
+    ops: SyncWriteOp[],
+    casesList: ProcurementCase[],
+    budgetsList: BudgetItem[],
+    alreadyQueuedBudgetIds: Set<string>
+  ) => {
+    const perms = currentAccess.permissions;
+    const canWriteDashboard =
+      currentAccess.role === 'admin' ||
+      perms.canCreateCase ||
+      perms.canEditAllCases ||
+      perms.canEditOwnCases ||
+      perms.canDeleteCase ||
+      perms.canManageBudgets ||
+      perms.canManageBilling ||
+      perms.canExportWorkspace;
+
+    if (!canWriteDashboard) return;
+
+    // 同步未在預算主檔修改清單中、但關聯案件動支/核銷統計已改變之 Budget_Master 彙算指標
+    for (const b of budgetsList) {
+      const docId = sanitizeDocId(b.id);
+      if (alreadyQueuedBudgetIds.has(docId)) continue;
+      const meta = budgetCloudMetaMap.get(docId);
+      if (!meta || !meta.hasValidServerCreatedAt || meta.id !== docId || meta.workspaceId !== TEAM_WORKSPACE_ID) {
+        continue;
+      }
+      const nextRollupFp = computeBudgetRollupFingerprint(b, casesList);
+      if (cloudBudgetRollupFingerprints.get(docId) === nextRollupFp) continue;
+      const rollupPayload = buildTeamBudgetRollupPayload({ budgetItem: b, allCases: casesList });
+      ops.push({
+        kind: 'budget_rollup',
+        id: docId,
+        path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${docId}`,
+        opType: OperationType.UPDATE,
+        opFingerprint: nextRollupFp,
+        nonCritical: true,
+        apply: (batch) => batch.update(doc(budgetsCol, docId), rollupPayload),
+        fallbackRetry: async () => {
+          const ref = doc(budgetsCol, docId);
+          const snap = await getDocServerFirst(ref);
+          if (!snap.exists()) return false;
+          const data = snap.data() as Record<string, unknown>;
+          if (currentAccess.role !== 'admin' && !isFirestoreTimestamp(data.serverCreatedAt)) {
+            return false;
+          }
+          await updateDoc(ref, {
+            ...rollupPayload,
+            ...(currentAccess.role === 'admin' && !isFirestoreTimestamp(data.serverCreatedAt)
+              ? { serverCreatedAt: serverTimestamp() }
+              : {})
+          });
+          return true;
+        },
+        onSuccess: () => {
+          cloudBudgetRollupFingerprints.set(docId, nextRollupFp);
+        }
+      });
+    }
+
+    // 同步 Visual_Dashboard/summary 即時彙總儀表板
+    const summary = computeVisualDashboardSummary(casesList, budgetsList, TEAM_WORKSPACE_ID);
+    const dashFp = computeDashboardFingerprint(summary);
+    if (cloudDashboardFingerprint !== dashFp) {
+      const hasExistingDash = dashboardMeta.hasValidServerCreatedAt;
+      const serializedDash = serializeVisualDashboardForFirestore(
+        summary,
+        dashboardMeta.serverCreatedAt
+      );
+      const { id: _id, workspaceId: _ws, serverCreatedAt: _sc, ...dashUpdateFields } =
+        serializedDash;
+      ops.push({
+        kind: 'dashboard',
+        id: 'summary',
+        path: `${wsPrefix}/${TEAM_COLLECTIONS.DASHBOARD}/summary`,
+        opType: hasExistingDash ? OperationType.UPDATE : OperationType.WRITE,
+        opFingerprint: dashFp,
+        nonCritical: true,
+        apply: (batch) => {
+          if (hasExistingDash) {
+            batch.update(dashboardRef, { ...dashUpdateFields, serverUpdatedAt: serverTimestamp() });
+          } else {
+            batch.set(dashboardRef, serializedDash);
+          }
+        },
+        fallbackRetry: async () => {
+          const snap = await getDocServerFirst(dashboardRef);
+          if (snap.exists() && isFirestoreTimestamp(snap.data().serverCreatedAt)) {
+            dashboardMeta = {
+              hasValidServerCreatedAt: true,
+              serverCreatedAt: snap.data().serverCreatedAt
+            };
+            await updateDoc(dashboardRef, { ...dashUpdateFields, serverUpdatedAt: serverTimestamp() });
+          } else {
+            await setDoc(dashboardRef, serializeVisualDashboardForFirestore(summary));
+            dashboardMeta = { hasValidServerCreatedAt: true };
+          }
+          return true;
+        },
+        onSuccess: () => {
+          dashboardMeta = { ...dashboardMeta, hasValidServerCreatedAt: true };
+          cloudDashboardFingerprint = dashFp;
+        }
+      });
+    }
+  };
+
   const pushDiffInternal = async (
     snapshot: RepositorySnapshot,
-    options?: { allowDeletes?: boolean; skipBlockedPermissionOps?: boolean }
+    options?: {
+      allowDeletes?: boolean;
+      explicitDeleteCaseIds?: Set<string>;
+      explicitDeleteBudgetIds?: Set<string>;
+      skipBlockedPermissionOps?: boolean;
+    }
   ): Promise<{
     uploadedCases: number;
     uploadedBudgets: number;
     error?: string;
     isPermissionBlocked?: boolean;
+    skippedPermissionItems?: SkippedPermissionItem[];
   }> => {
     if (disposed) {
       return { uploadedCases: 0, uploadedBudgets: 0, error: '同步連線已中斷' };
@@ -2238,174 +4326,432 @@ export async function startFirestoreWorkspaceSync(
     }
 
     const allowDeletes = options?.allowDeletes !== false;
+    const explicitDeleteCaseIds = options?.explicitDeleteCaseIds;
+    const explicitDeleteBudgetIds = options?.explicitDeleteBudgetIds;
     const skipBlockedPermissionOps = options?.skipBlockedPermissionOps !== false;
+    const pendingDirtyCaseIds = loadPendingDirtyCaseIds();
+    const pendingDeletedCaseIds = loadPendingDeletedCaseIds();
+    const pendingDirtyBudgetIds = loadPendingDirtyBudgetIds();
+    const pendingDeletedBudgetIds = loadPendingDeletedBudgetIds();
     const ops: SyncWriteOp[] = [];
+    const skippedPermissionItems: Array<SkippedPermissionItem & { fpKey: string }> = [];
     const perms = currentAccess.permissions;
     const alreadySyncedCaseIds: string[] = [];
+    const alreadySyncedBudgetIds: string[] = [];
     const trackedInFlightIds = new Set<string>();
+    const queuedBudgetIds = new Set<string>();
     let currentReadPath = wsPrefix;
 
+    const snapshotBudgetMap = new Map(
+      (snapshot.budgets || []).map((b) => [sanitizeDocId(b.id), b])
+    );
+
     try {
-      // 1. Diff cases（嚴格依角色權限送出異動）
+      // 1. Diff Case_Master + Case_Timeline + Payment_Reimbursement
       const localCaseIds = new Set<string>();
       for (const c of snapshot.cases) {
         const docId = sanitizeDocId(c.id);
         localCaseIds.add(docId);
-        const normalizedCase: ProcurementCase = { ...c, id: docId };
+        const resolvedBudgetCode = c.budgetItemId
+          ? snapshotBudgetMap.get(sanitizeDocId(c.budgetItemId))?.budgetCode ||
+            cloudBudgetsMap.get(sanitizeDocId(c.budgetItemId))?.budgetCode ||
+            c.budgetCode
+          : undefined;
+        const normalizedCase: ProcurementCase = {
+          ...c,
+          id: docId,
+          budgetCode: c.budgetItemId ? resolvedBudgetCode : undefined
+        };
         const fp = computeCaseFingerprint(normalizedCase);
         const prevFp = cloudCaseFingerprints.get(docId);
+        const existingCloudBudgetCode = caseCloudMetaMap.get(docId)?.budgetCode;
+        const budgetCodeChanged =
+          prevFp !== undefined &&
+          (existingCloudBudgetCode || '') !== (normalizedCase.budgetCode || '');
 
         if (prevFp === undefined) {
-          if (!perms.canCreateCase) continue;
-          const stampedCase: ProcurementCase = {
-            ...normalizedCase,
-            createdByUid: user.uid,
-            createdByEmail: userEmail,
-            createdByName:
-              normalizedCase.createdByName || user.displayName || userEmail.split('@')[0]
-          };
-          let effectiveCreator = { createdByUid: user.uid, createdByEmail: userEmail };
-          let effectiveFp = computeCaseFingerprint(stampedCase);
-          trackedInFlightIds.add(docId);
-          ops.push({
-            kind: 'case',
-            id: docId,
-            path: `${wsPrefix}/cases/${docId}`,
-            opType: OperationType.WRITE,
-            dirtyCaseId: docId,
-            committedFp: fp,
-            apply: (batch) => {
-              batch.set(
-                doc(casesCol, docId),
-                serializeTeamCaseForFirestore(stampedCase, user)
-              );
-            },
+          const isDirtyCase = pendingDirtyCaseIds.has(docId) || pendingDirtyCaseIds.has(c.id);
+          const isAdminRole = currentAccess.role === 'admin';
+          const canCollaborateAll = Boolean(
+            isAdminRole || perms.canEditAllCases || currentAccess.role === 'handler'
+          );
+          const explicitCreatorEmail = normalizeEmail(normalizedCase.createdByEmail);
+          const explicitAssigneeEmail = normalizeEmail(normalizedCase.assignedToEmail);
+          const isOwnedByAnotherMember =
+            !canCollaborateAll &&
+            Boolean(explicitCreatorEmail || explicitAssigneeEmail) &&
+            explicitCreatorEmail !== userEmail &&
+            explicitAssigneeEmail !== userEmail;
+          if (isOwnedByAnotherMember) {
+            // 僅唯讀或無跨案權限角色不可寫入他人採購案
+            continue;
+          }
+
+          // 寫入前即時檢查伺服器端是否已存在同 ID 文件（避免多人同步時誤以 set 覆蓋已存在文件觸發 immutable 權限拒絕）
+          currentReadPath = `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`;
+          const existingServerSnap = await getDocServerFirst(doc(casesCol, docId));
+          if (existingServerSnap.exists()) {
+            const existingMeta = extractCaseCloudMeta(existingServerSnap.data());
+            caseCloudMetaMap.set(docId, existingMeta);
+            caseCreatorMap.set(docId, {
+              createdByUid: existingMeta.createdByUid,
+              createdByEmail: existingMeta.createdByEmail,
+              assignedToEmail: existingMeta.assignedToEmail
+            });
+            const mergedWithServerCreator: ProcurementCase = {
+              ...normalizedCase,
+              createdByUid: existingMeta.createdByUid || normalizedCase.createdByUid,
+              createdByEmail: existingMeta.createdByEmail || normalizedCase.createdByEmail
+            };
+            const allowExistingEdit =
+              canUserEditCase(currentAccess, mergedWithServerCreator) ||
+              canUserEditBilling(currentAccess, mergedWithServerCreator);
+            if (!allowExistingEdit) {
+              if (isDirtyCase) {
+                skippedPermissionItems.push({
+                  kind: 'case_edit',
+                  id: docId,
+                  path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+                  label: `修改採購案「${normalizedCase.caseNumber} ${normalizedCase.caseName}」`,
+                  reason: `帳號（${currentAccess.currentEmail}）非此案建立者／被指派承辦人，且無協作編輯全股案件權限，變更未寫入雲端`,
+                  fpKey: `case_edit::${fp}`
+                });
+              }
+              continue;
+            }
+            let effectiveFp = computeCaseFingerprint(mergedWithServerCreator);
+            let nextMeta: ExistingCloudCaseMeta | undefined = existingMeta;
+            trackedInFlightIds.add(docId);
+            ops.push({
+              kind: 'case',
+              id: docId,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+              opType: OperationType.UPDATE,
+              dirtyCaseId: docId,
+              committedFp: fp,
+              committedEffectiveFp: effectiveFp,
+              apply: (batch) => {
+                const built = buildTeamCaseUpdatePayload({
+                  caseItem: mergedWithServerCreator,
+                  fallbackUser: user,
+                  existingMeta,
+                  access: currentAccess,
+                  resolvedBudgetCode
+                });
+                nextMeta = built.nextMeta;
+                batch.update(doc(casesCol, docId), built.payload);
+              },
               fallbackRetry: async () => {
                 const ref = doc(casesCol, docId);
                 const snap = await getDocServerFirst(ref);
                 if (snap.exists()) {
-                  const snapData = snap.data();
-                  const serverCreated = isFirestoreTimestamp(snapData.serverCreatedAt)
-                    ? snapData.serverCreatedAt
-                    : undefined;
-                  if (serverCreated) {
-                    caseCreatedAtMap.set(docId, serverCreated);
-                  }
-                  const serverCreator = {
-                    createdByUid:
-                      typeof snapData.createdByUid === 'string' && snapData.createdByUid.trim()
-                        ? snapData.createdByUid.trim()
-                        : undefined,
-                    createdByEmail:
-                      typeof snapData.createdByEmail === 'string' && snapData.createdByEmail.trim()
-                        ? snapData.createdByEmail.trim()
-                        : undefined
-                  };
-                  caseCreatorMap.set(docId, serverCreator);
-                  effectiveCreator = {
-                    createdByUid: serverCreator.createdByUid || user.uid,
-                    createdByEmail: serverCreator.createdByEmail || userEmail
-                  };
-                  const existingCase: ProcurementCase = {
+                  const snapMeta = extractCaseCloudMeta(snap.data());
+                  caseCloudMetaMap.set(docId, snapMeta);
+                  const retryMerged: ProcurementCase = {
                     ...normalizedCase,
-                    createdByUid: serverCreator.createdByUid || normalizedCase.createdByUid,
-                    createdByEmail: serverCreator.createdByEmail || normalizedCase.createdByEmail
+                    createdByUid: snapMeta.createdByUid || normalizedCase.createdByUid,
+                    createdByEmail: snapMeta.createdByEmail || normalizedCase.createdByEmail
                   };
-                  effectiveFp = computeCaseFingerprint(existingCase);
-                  await setDoc(
+                  effectiveFp = computeCaseFingerprint(retryMerged);
+                  nextMeta = await updateOrRepairTeamCaseDoc({
                     ref,
-                    serializeTeamCaseForFirestore(
-                      existingCase,
-                      user,
-                      serverCreated,
-                      serverCreator
-                    )
-                  );
+                    caseItem: retryMerged,
+                    fallbackUser: user,
+                    existingMeta: snapMeta,
+                    access: currentAccess,
+                    resolvedBudgetCode
+                  });
                   return true;
                 }
                 return false;
               },
-            onSuccess: () => {
-              caseCreatorMap.set(docId, effectiveCreator);
-              cloudCaseFingerprints.set(docId, effectiveFp);
-            }
-          });
-        } else if (prevFp !== fp) {
-          const allowEdit =
-            canUserEditCase(currentAccess, normalizedCase) ||
-            canUserEditBilling(currentAccess, normalizedCase);
-          if (!allowEdit) continue;
-
-          let existingCreatedAt = caseCreatedAtMap.get(docId);
-          let existingCreator = caseCreatorMap.get(docId);
-          if (
-            !isFirestoreTimestamp(existingCreatedAt) ||
-            !existingCreator?.createdByUid ||
-            !existingCreator?.createdByEmail
-          ) {
-            currentReadPath = `${wsPrefix}/cases/${docId}`;
-            const snap = await getDocServerFirst(doc(casesCol, docId));
-            if (snap.exists()) {
-              const snapData = snap.data();
-              existingCreatedAt = isFirestoreTimestamp(snapData.serverCreatedAt)
-                ? snapData.serverCreatedAt
-                : undefined;
-              if (existingCreatedAt) {
-                caseCreatedAtMap.set(docId, existingCreatedAt);
+              onSuccess: () => {
+                if (nextMeta) {
+                  caseCloudMetaMap.set(docId, nextMeta);
+                  caseCreatorMap.set(docId, {
+                    createdByUid: nextMeta.createdByUid,
+                    createdByEmail: nextMeta.createdByEmail,
+                    assignedToEmail: nextMeta.assignedToEmail
+                  });
+                }
+                cloudMasterCaseMap.set(docId, mergedWithServerCreator);
+                cloudCaseFingerprints.set(docId, effectiveFp);
               }
-              existingCreator = {
-                createdByUid:
-                  typeof snapData.createdByUid === 'string' && snapData.createdByUid.trim()
-                    ? snapData.createdByUid.trim()
-                    : undefined,
-                createdByEmail:
-                  typeof snapData.createdByEmail === 'string' && snapData.createdByEmail.trim()
-                    ? snapData.createdByEmail.trim()
-                    : undefined
-              };
-              caseCreatorMap.set(docId, existingCreator);
-            }
+            });
+            enqueueChildSyncOpsForCase(ops, mergedWithServerCreator, resolvedBudgetCode);
+            continue;
           }
-          let effectiveFp = fp;
+
+          if (!perms.canCreateCase) {
+            if (isDirtyCase) {
+              skippedPermissionItems.push({
+                kind: 'case_create',
+                id: docId,
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+                label: `新增採購案「${normalizedCase.caseNumber} ${normalizedCase.caseName}」`,
+                reason: `帳號（${currentAccess.currentEmail}）無「新增採購案」權限，未寫入雲端`,
+                fpKey: `case_create::${fp}`
+              });
+            }
+            continue;
+          }
+          const stampedCreatorUid = isAdminRole
+            ? normalizedCase.createdByUid || user.uid
+            : user.uid;
+          const stampedCreatorEmail = isAdminRole
+            ? explicitCreatorEmail || userEmail
+            : userEmail;
+          const stampedCase: ProcurementCase = {
+            ...normalizedCase,
+            createdByUid: stampedCreatorUid,
+            createdByEmail: stampedCreatorEmail,
+            createdByName:
+              normalizedCase.createdByName ||
+              user.displayName ||
+              stampedCreatorEmail.split('@')[0]
+          };
+          let effectiveCreator = {
+            createdByUid: stampedCreatorUid,
+            createdByEmail: stampedCreatorEmail
+          };
+          let effectiveFp = computeCaseFingerprint(stampedCase);
+          let nextMeta: ExistingCloudCaseMeta = {
+            hasValidServerCreatedAt: true,
+            createdByUid: stampedCreatorUid,
+            createdByEmail: stampedCreatorEmail,
+            assignedToEmail: stampedCase.assignedToEmail,
+            budgetCode: resolvedBudgetCode,
+            id: docId,
+            workspaceId: TEAM_WORKSPACE_ID,
+            keys: Object.keys(
+              serializeTeamCaseForFirestore(
+                stampedCase,
+                user,
+                undefined,
+                undefined,
+                resolvedBudgetCode
+              )
+            )
+          };
           trackedInFlightIds.add(docId);
           ops.push({
             kind: 'case',
             id: docId,
-            path: `${wsPrefix}/cases/${docId}`,
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
             opType: OperationType.WRITE,
             dirtyCaseId: docId,
             committedFp: fp,
+            committedEffectiveFp: effectiveFp,
             apply: (batch) => {
-              batch.set(
-                doc(casesCol, docId),
-                serializeTeamCaseForFirestore(
-                  normalizedCase,
-                  user,
-                  existingCreatedAt,
-                  existingCreator
-                )
+              const serializedCreate = serializeTeamCaseChecked(
+                stampedCase,
+                user,
+                undefined,
+                undefined,
+                resolvedBudgetCode,
+                'Case_Master create'
               );
+              batch.set(doc(casesCol, docId), serializedCreate);
             },
             fallbackRetry: async () => {
               const ref = doc(casesCol, docId);
               const snap = await getDocServerFirst(ref);
               if (snap.exists()) {
-                const snapData = snap.data();
-                const serverCreated = isFirestoreTimestamp(snapData.serverCreatedAt)
-                  ? snapData.serverCreatedAt
-                  : undefined;
-                if (serverCreated) {
-                  caseCreatedAtMap.set(docId, serverCreated);
-                }
+                const snapMeta = extractCaseCloudMeta(snap.data());
+                caseCloudMetaMap.set(docId, snapMeta);
                 const serverCreator = {
-                  createdByUid:
-                    typeof snapData.createdByUid === 'string' && snapData.createdByUid.trim()
-                      ? snapData.createdByUid.trim()
-                      : undefined,
-                  createdByEmail:
-                    typeof snapData.createdByEmail === 'string' && snapData.createdByEmail.trim()
-                      ? snapData.createdByEmail.trim()
-                      : undefined
+                  createdByUid: snapMeta.createdByUid,
+                  createdByEmail: snapMeta.createdByEmail,
+                  assignedToEmail: snapMeta.assignedToEmail
+                };
+                caseCreatorMap.set(docId, serverCreator);
+                effectiveCreator = {
+                  createdByUid: serverCreator.createdByUid || user.uid,
+                  createdByEmail: serverCreator.createdByEmail || userEmail
+                };
+                const existingCase: ProcurementCase = {
+                  ...normalizedCase,
+                  createdByUid: serverCreator.createdByUid || normalizedCase.createdByUid,
+                  createdByEmail: serverCreator.createdByEmail || normalizedCase.createdByEmail
+                };
+                effectiveFp = computeCaseFingerprint(existingCase);
+                nextMeta = await updateOrRepairTeamCaseDoc({
+                  ref,
+                  caseItem: existingCase,
+                  fallbackUser: user,
+                  existingMeta: snapMeta,
+                  access: currentAccess,
+                  resolvedBudgetCode
+                });
+                return true;
+              }
+              const serializedCreate = serializeTeamCaseChecked(
+                stampedCase,
+                user,
+                undefined,
+                undefined,
+                resolvedBudgetCode,
+                'Case_Master create retry'
+              );
+              nextMeta = {
+                hasValidServerCreatedAt: true,
+                createdByUid: stampedCreatorUid,
+                createdByEmail: stampedCreatorEmail,
+                assignedToEmail: stampedCase.assignedToEmail,
+                budgetCode: resolvedBudgetCode,
+                id: docId,
+                workspaceId: TEAM_WORKSPACE_ID,
+                keys: Object.keys(serializedCreate)
+              };
+              await setDoc(ref, serializedCreate);
+              return true;
+            },
+            onSuccess: () => {
+              caseCloudMetaMap.set(docId, nextMeta);
+              caseCreatorMap.set(docId, effectiveCreator);
+              cloudMasterCaseMap.set(docId, stampedCase);
+              cloudCaseFingerprints.set(docId, effectiveFp);
+            }
+          });
+
+          enqueueChildSyncOpsForCase(ops, stampedCase, resolvedBudgetCode);
+        } else if (prevFp !== fp || budgetCodeChanged) {
+          const isDirtyCase = pendingDirtyCaseIds.has(docId) || pendingDirtyCaseIds.has(c.id);
+          const allowEdit =
+            canUserEditCase(currentAccess, normalizedCase) ||
+            canUserEditBilling(currentAccess, normalizedCase);
+          if (!allowEdit) {
+            if (budgetCodeChanged && perms.canManageBudgets) {
+              // 會計／預算管理員修改預算科目代碼時，僅更新關聯採購案之 budgetItemId / budgetCode
+              ops.push({
+                kind: 'case',
+                id: docId,
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+                opType: OperationType.UPDATE,
+                dirtyCaseId: docId,
+                committedFp: fp,
+                apply: (batch) => {
+                  batch.update(
+                    doc(casesCol, docId),
+                    stripUndefinedDeep({
+                      budgetItemId: normalizedCase.budgetItemId || deleteField(),
+                      budgetCode: normalizedCase.budgetCode || deleteField(),
+                      updatedAt: new Date().toISOString(),
+                      serverUpdatedAt: serverTimestamp()
+                    })
+                  );
+                },
+                onSuccess: () => {
+                  const prevMeta = caseCloudMetaMap.get(docId);
+                  if (prevMeta) {
+                    caseCloudMetaMap.set(docId, { ...prevMeta, budgetCode: normalizedCase.budgetCode });
+                  }
+                }
+              });
+              continue;
+            }
+            if (isDirtyCase) {
+              skippedPermissionItems.push({
+                kind: 'case_edit',
+                id: docId,
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+                label: `修改採購案「${normalizedCase.caseNumber} ${normalizedCase.caseName}」`,
+                reason: `帳號（${currentAccess.currentEmail}）非此案建立者／被指派承辦人，且無協作編輯全股案件權限，變更未寫入雲端`,
+                fpKey: `case_edit::${fp}`
+              });
+            }
+            continue;
+          }
+
+          let existingMeta = caseCloudMetaMap.get(docId);
+          let docMissingOnServer = false;
+          if (
+            !existingMeta ||
+            !existingMeta.hasValidServerCreatedAt ||
+            !existingMeta.createdByUid ||
+            !existingMeta.createdByEmail
+          ) {
+            currentReadPath = `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`;
+            const snap = await getDocServerFirst(doc(casesCol, docId));
+            if (snap.exists()) {
+              existingMeta = extractCaseCloudMeta(snap.data());
+              caseCloudMetaMap.set(docId, existingMeta);
+              caseCreatorMap.set(docId, {
+                createdByUid: existingMeta.createdByUid,
+                createdByEmail: existingMeta.createdByEmail,
+                assignedToEmail: existingMeta.assignedToEmail
+              });
+            } else {
+              docMissingOnServer = true;
+              existingMeta = undefined;
+            }
+          }
+          let effectiveFp = fp;
+          let nextMeta: ExistingCloudCaseMeta | undefined = existingMeta;
+          trackedInFlightIds.add(docId);
+          ops.push({
+            kind: 'case',
+            id: docId,
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+            opType: docMissingOnServer ? OperationType.WRITE : OperationType.UPDATE,
+            dirtyCaseId: docId,
+            committedFp: fp,
+            apply: (batch) => {
+              const ref = doc(casesCol, docId);
+              if (!docMissingOnServer && existingMeta) {
+                const built = buildTeamCaseUpdatePayload({
+                  caseItem: normalizedCase,
+                  fallbackUser: user,
+                  existingMeta,
+                  access: currentAccess,
+                  resolvedBudgetCode
+                });
+                nextMeta = built.nextMeta;
+                batch.update(ref, built.payload);
+              } else {
+                const isAdminRole = currentAccess.role === 'admin';
+                const createUid = isAdminRole ? normalizedCase.createdByUid || user.uid : user.uid;
+                const createEmail = isAdminRole
+                  ? normalizeEmail(normalizedCase.createdByEmail) || userEmail
+                  : userEmail;
+                const createCase: ProcurementCase = {
+                  ...normalizedCase,
+                  createdByUid: createUid,
+                  createdByEmail: createEmail,
+                  createdByName:
+                    normalizedCase.createdByName || user.displayName || createEmail.split('@')[0]
+                };
+                const serializedCreate = serializeTeamCaseChecked(
+                  createCase,
+                  user,
+                  undefined,
+                  undefined,
+                  resolvedBudgetCode,
+                  'Case_Master update->create'
+                );
+                nextMeta = {
+                  hasValidServerCreatedAt: true,
+                  createdByUid: createUid,
+                  createdByEmail: createEmail,
+                  assignedToEmail: createCase.assignedToEmail,
+                  budgetCode: resolvedBudgetCode,
+                  id: docId,
+                  workspaceId: TEAM_WORKSPACE_ID,
+                  keys: Object.keys(serializedCreate)
+                };
+                batch.set(ref, serializedCreate);
+              }
+            },
+            fallbackRetry: async () => {
+              const ref = doc(casesCol, docId);
+              const snap = await getDocServerFirst(ref);
+              if (snap.exists()) {
+                const snapMeta = extractCaseCloudMeta(snap.data());
+                caseCloudMetaMap.set(docId, snapMeta);
+                const serverCreator = {
+                  createdByUid: snapMeta.createdByUid,
+                  createdByEmail: snapMeta.createdByEmail,
+                  assignedToEmail: snapMeta.assignedToEmail
                 };
                 caseCreatorMap.set(docId, serverCreator);
                 const mergedForRetry: ProcurementCase = {
@@ -2414,231 +4760,523 @@ export async function startFirestoreWorkspaceSync(
                   createdByEmail: serverCreator.createdByEmail || normalizedCase.createdByEmail
                 };
                 effectiveFp = computeCaseFingerprint(mergedForRetry);
-                await setDoc(
+                nextMeta = await updateOrRepairTeamCaseDoc({
                   ref,
-                  serializeTeamCaseForFirestore(
-                    mergedForRetry,
-                    user,
-                    serverCreated,
-                    serverCreator
-                  )
-                );
+                  caseItem: mergedForRetry,
+                  fallbackUser: user,
+                  existingMeta: snapMeta,
+                  access: currentAccess,
+                  resolvedBudgetCode
+                });
                 return true;
               }
+              const isAdminRole = currentAccess.role === 'admin';
+              const createUid = isAdminRole ? normalizedCase.createdByUid || user.uid : user.uid;
+              const createEmail = isAdminRole
+                ? normalizeEmail(normalizedCase.createdByEmail) || userEmail
+                : userEmail;
               const createCase: ProcurementCase = {
                 ...normalizedCase,
-                createdByUid: user.uid,
-                createdByEmail: userEmail,
+                createdByUid: createUid,
+                createdByEmail: createEmail,
                 createdByName:
-                  normalizedCase.createdByName || user.displayName || userEmail.split('@')[0]
+                  normalizedCase.createdByName || user.displayName || createEmail.split('@')[0]
               };
               effectiveFp = computeCaseFingerprint(createCase);
-              await setDoc(ref, serializeTeamCaseForFirestore(createCase, user));
+              const serializedCreate = serializeTeamCaseChecked(
+                createCase,
+                user,
+                undefined,
+                undefined,
+                resolvedBudgetCode,
+                'Case_Master update->create retry'
+              );
+              nextMeta = {
+                hasValidServerCreatedAt: true,
+                createdByUid: createUid,
+                createdByEmail: createEmail,
+                assignedToEmail: createCase.assignedToEmail,
+                budgetCode: resolvedBudgetCode,
+                id: docId,
+                workspaceId: TEAM_WORKSPACE_ID,
+                keys: Object.keys(serializedCreate)
+              };
+              await setDoc(ref, serializedCreate);
               return true;
             },
             onSuccess: () => {
+              if (nextMeta) {
+                caseCloudMetaMap.set(docId, nextMeta);
+                caseCreatorMap.set(docId, {
+                  createdByUid: nextMeta.createdByUid,
+                  createdByEmail: nextMeta.createdByEmail,
+                  assignedToEmail: nextMeta.assignedToEmail
+                });
+              }
+              cloudMasterCaseMap.set(docId, normalizedCase);
               cloudCaseFingerprints.set(docId, effectiveFp);
             }
           });
+
+          enqueueChildSyncOpsForCase(ops, normalizedCase, resolvedBudgetCode);
         } else {
           alreadySyncedCaseIds.push(docId);
         }
       }
 
-      if (allowDeletes && perms.canDeleteCase) {
-        for (const oldId of Array.from(cloudCaseFingerprints.keys())) {
-          if (!localCaseIds.has(oldId)) {
-            ops.push({
-              kind: 'delete_case',
+      for (const oldId of Array.from(cloudCaseFingerprints.keys())) {
+        if (localCaseIds.has(oldId)) continue;
+        const isExplicitDelete = Boolean(
+          explicitDeleteCaseIds?.has(oldId) || pendingDeletedCaseIds.has(oldId)
+        );
+        const shouldDeleteThisCase = allowDeletes || isExplicitDelete;
+        if (!shouldDeleteThisCase) continue;
+        if (!perms.canDeleteCase) {
+          if (isExplicitDelete) {
+            skippedPermissionItems.push({
+              kind: 'case_delete',
               id: oldId,
-              path: `${wsPrefix}/cases/${oldId}`,
-              opType: OperationType.DELETE,
-              apply: (batch) => {
-                batch.delete(doc(casesCol, oldId));
-              },
-              onSuccess: () => {
-                cloudCaseFingerprints.delete(oldId);
-                caseCreatedAtMap.delete(oldId);
-                caseCreatorMap.delete(oldId);
-              }
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${oldId}`,
+              label: `刪除採購案（${oldId}）`,
+              reason: `帳號（${currentAccess.currentEmail}）無「刪除採購案」權限，雲端資料未刪除`,
+              fpKey: `case_delete::${oldId}`
             });
           }
+          continue;
+        }
+        // 同步刪除該採購案底下所有 Case_Timeline 與 Payment_Reimbursement 子文件
+        const tlIds = cloudTimelineDocIdsByCase.get(oldId);
+        if (tlIds) {
+          tlIds.forEach((tlId) => {
+            ops.push({
+              kind: 'delete_timeline',
+              id: tlId,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.TIMELINE}/${tlId}`,
+              opType: OperationType.DELETE,
+              apply: (batch) => batch.delete(doc(timelineCol, tlId)),
+              onSuccess: () => {
+                timelineCloudMetaMap.delete(tlId);
+                cloudTimelineFingerprints.delete(tlId);
+              }
+            });
+          });
+        }
+        const payIds = cloudPaymentDocIdsByCase.get(oldId);
+        if (payIds) {
+          payIds.forEach((payId) => {
+            ops.push({
+              kind: 'delete_payment',
+              id: payId,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.PAYMENTS}/${payId}`,
+              opType: OperationType.DELETE,
+              apply: (batch) => batch.delete(doc(paymentsCol, payId)),
+              onSuccess: () => {
+                paymentCloudMetaMap.delete(payId);
+                cloudPaymentFingerprints.delete(payId);
+              }
+            });
+          });
+        }
+        ops.push({
+          kind: 'delete_case',
+          id: oldId,
+          path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${oldId}`,
+          opType: OperationType.DELETE,
+          apply: (batch) => {
+            batch.delete(doc(casesCol, oldId));
+          },
+          onSuccess: () => {
+            cloudCaseFingerprints.delete(oldId);
+            cloudMasterCaseMap.delete(oldId);
+            cloudTimelineByCaseMap.delete(oldId);
+            cloudTimelineDocIdsByCase.delete(oldId);
+            cloudPaymentsByCaseMap.delete(oldId);
+            cloudPaymentDocIdsByCase.delete(oldId);
+            caseCreatorMap.delete(oldId);
+            caseCloudMetaMap.delete(oldId);
+          }
+        });
+      }
+
+      if (explicitDeleteCaseIds && explicitDeleteCaseIds.size > 0) {
+        const orphanDeleteIds = Array.from(explicitDeleteCaseIds).filter(
+          (id) => !localCaseIds.has(id) && !cloudCaseFingerprints.has(id)
+        );
+        if (orphanDeleteIds.length > 0) {
+          clearPendingDeletedCaseIds(orphanDeleteIds);
         }
       }
 
-      // 2. Diff budgets（僅具備預算管理權限者可寫入）
-      if (perms.canManageBudgets) {
-        const localBudgetIds = new Set<string>();
-        for (const b of snapshot.budgets) {
-          const docId = sanitizeDocId(b.id);
-          localBudgetIds.add(docId);
-          const normalizedBudget: BudgetItem = { ...b, id: docId };
-          const fp = computeBudgetFingerprint(normalizedBudget);
-          const prevFp = cloudBudgetFingerprints.get(docId);
-          if (prevFp !== fp) {
-            let existingCreatedAt = budgetCreatedAtMap.get(docId);
-            if (prevFp !== undefined && !existingCreatedAt) {
-              currentReadPath = `${wsPrefix}/budgets/${docId}`;
-              const snap = await getDocServerFirst(doc(budgetsCol, docId));
-              if (snap.exists()) {
-                existingCreatedAt = snap.data().serverCreatedAt;
-                budgetCreatedAtMap.set(docId, existingCreatedAt);
-              }
-            }
-            ops.push({
-              kind: 'budget',
-              id: docId,
-              path: `${wsPrefix}/budgets/${docId}`,
-              opType: OperationType.WRITE,
-              apply: (batch) => {
-                batch.set(
-                  doc(budgetsCol, docId),
-                  serializeTeamBudgetForFirestore(normalizedBudget, existingCreatedAt)
-                );
-              },
-              fallbackRetry: async () => {
-                const ref = doc(budgetsCol, docId);
-                const snap = await getDocServerFirst(ref);
-                const serverCreated = snap.exists() ? snap.data().serverCreatedAt : undefined;
-                if (serverCreated) {
-                  budgetCreatedAtMap.set(docId, serverCreated);
-                }
-                await setDoc(ref, serializeTeamBudgetForFirestore(normalizedBudget, serverCreated));
-                return true;
-              },
-              onSuccess: () => {
-                cloudBudgetFingerprints.set(docId, fp);
-              }
-            });
-          }
-        }
-        if (allowDeletes) {
-          for (const oldId of Array.from(cloudBudgetFingerprints.keys())) {
-            if (!localBudgetIds.has(oldId)) {
-              ops.push({
-                kind: 'delete_budget',
-                id: oldId,
-                path: `${wsPrefix}/budgets/${oldId}`,
-                opType: OperationType.DELETE,
-                apply: (batch) => {
-                  batch.delete(doc(budgetsCol, oldId));
-                },
-                onSuccess: () => {
-                  cloudBudgetFingerprints.delete(oldId);
-                  budgetCreatedAtMap.delete(oldId);
-                }
+      // 2. Diff Budget_Master（含彙算統計）
+      const localBudgetIds = new Set<string>();
+      for (const b of snapshot.budgets) {
+        const docId = sanitizeDocId(b.id);
+        localBudgetIds.add(docId);
+        const normalizedBudget: BudgetItem = { ...b, id: docId };
+        const fp = computeBudgetFingerprint(normalizedBudget);
+        const prevFp = cloudBudgetFingerprints.get(docId);
+        if (prevFp !== fp) {
+          if (!perms.canManageBudgets) {
+            if (pendingDirtyBudgetIds.has(docId) || pendingDirtyBudgetIds.has(b.id)) {
+              skippedPermissionItems.push({
+                kind: prevFp === undefined ? 'budget_create' : 'budget_edit',
+                id: docId,
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${docId}`,
+                label: `${prevFp === undefined ? '新增' : '修改'}預算科目「${normalizedBudget.budgetCode} ${normalizedBudget.subjectName}」`,
+                reason: `帳號（${currentAccess.currentEmail}）無「預算科目管理」權限，變更未寫入雲端`,
+                fpKey: `budget::${fp}`
               });
             }
+            continue;
           }
-        }
-      }
-
-      // 3. Diff caseHistory（僅具備刪除權限者可新增稽核紀錄）
-      if (perms.canDeleteCase) {
-        for (const h of snapshot.caseHistory) {
-          const docId = sanitizeDocId(h.id);
-          if (!cloudHistoryIds.has(docId)) {
-            ops.push({
-              kind: 'history',
-              id: docId,
-              path: `${wsPrefix}/caseHistory/${docId}`,
-              opType: OperationType.CREATE,
-              apply: (batch) => {
-                batch.set(
-                  doc(historyCol, docId),
-                  serializeTeamHistoryForFirestore({ ...h, id: docId })
-                );
-              },
-              fallbackRetry: async () => {
-                const snap = await getDocServerFirst(doc(historyCol, docId));
-                return snap.exists();
-              },
-              onSuccess: () => {
-                cloudHistoryIds.add(docId);
+          queuedBudgetIds.add(docId);
+          let existingBudgetMeta = budgetCloudMetaMap.get(docId);
+          let budgetMissingOnServer = prevFp === undefined;
+          if (prevFp !== undefined && (!existingBudgetMeta || !existingBudgetMeta.hasValidServerCreatedAt)) {
+            currentReadPath = `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${docId}`;
+            const snap = await getDocServerFirst(doc(budgetsCol, docId));
+            if (snap.exists()) {
+              existingBudgetMeta = extractBudgetCloudMeta(snap.data());
+              budgetCloudMetaMap.set(docId, existingBudgetMeta);
+            } else {
+              budgetMissingOnServer = true;
+              existingBudgetMeta = undefined;
+            }
+          }
+          let nextBudgetMeta: ExistingCloudBudgetMeta = {
+            hasValidServerCreatedAt: true,
+            id: docId,
+            workspaceId: TEAM_WORKSPACE_ID,
+            keys: Object.keys(serializeTeamBudgetForFirestore(normalizedBudget, snapshot.cases))
+          };
+          const rollupFp = computeBudgetRollupFingerprint(normalizedBudget, snapshot.cases);
+          ops.push({
+            kind: 'budget',
+            id: docId,
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${docId}`,
+            opType: budgetMissingOnServer ? OperationType.WRITE : OperationType.UPDATE,
+            apply: (batch) => {
+              const ref = doc(budgetsCol, docId);
+              if (!budgetMissingOnServer && existingBudgetMeta) {
+                const built = buildTeamBudgetUpdatePayload({
+                  budgetItem: normalizedBudget,
+                  allCases: snapshot.cases,
+                  existingMeta: existingBudgetMeta,
+                  isAdmin: currentAccess.role === 'admin'
+                });
+                nextBudgetMeta = built.nextMeta;
+                batch.update(ref, built.payload);
+              } else {
+                batch.set(ref, serializeTeamBudgetForFirestore(normalizedBudget, snapshot.cases));
               }
-            });
-          }
+            },
+            fallbackRetry: async () => {
+              const ref = doc(budgetsCol, docId);
+              const snap = await getDocServerFirst(ref);
+              if (snap.exists()) {
+                const snapMeta = extractBudgetCloudMeta(snap.data());
+                budgetCloudMetaMap.set(docId, snapMeta);
+                nextBudgetMeta = await updateOrRepairTeamBudgetDoc({
+                  ref,
+                  budgetItem: normalizedBudget,
+                  allCases: snapshot.cases,
+                  existingMeta: snapMeta,
+                  isAdmin: currentAccess.role === 'admin'
+                });
+                return true;
+              }
+              await setDoc(ref, serializeTeamBudgetForFirestore(normalizedBudget, snapshot.cases));
+              return true;
+            },
+            onSuccess: () => {
+              budgetCloudMetaMap.set(docId, nextBudgetMeta);
+              cloudBudgetsMap.set(docId, normalizedBudget);
+              cloudBudgetFingerprints.set(docId, fp);
+              cloudBudgetRollupFingerprints.set(docId, rollupFp);
+            }
+          });
+        } else {
+          alreadySyncedBudgetIds.push(docId);
         }
       }
 
-      // 4. Diff meta（僅具備匯出總庫權限者可更新 sheetUrl / lastDriveSyncAt，不覆蓋團隊共用 Drive 根目錄設定）
-      if (perms.canExportWorkspace) {
-        const nextSheet = clampString(snapshot.sheetUrl, 1000);
-        const nextDriveAt = clampString(snapshot.lastDriveSyncAt, 100);
-        if (
-          nextSheet !== cloudMetaSnapshot.sheetUrl ||
-          nextDriveAt !== cloudMetaSnapshot.lastDriveSyncAt
-        ) {
-          currentReadPath = `${wsPrefix}/meta/workspace`;
-          const metaSnap = await getDocServerFirst(metaRef);
-          if (metaSnap.exists()) {
-            const metaData = metaSnap.data() as Record<string, unknown>;
-            metaCreatedAt = metaData.serverCreatedAt;
-            const metaUpdatePayload = stripUndefinedDeep({
-              ...(currentAccess.role === 'admin' && metaData.workspaceId !== TEAM_WORKSPACE_ID
-                ? { workspaceId: TEAM_WORKSPACE_ID }
-                : {}),
-              ...(typeof metaData.initialized !== 'boolean' ? { initialized: true } : {}),
-              sheetUrl: nextSheet,
-              lastDriveSyncAt: nextDriveAt,
-              serverUpdatedAt: serverTimestamp()
+      for (const oldId of Array.from(cloudBudgetFingerprints.keys())) {
+        if (localBudgetIds.has(oldId)) continue;
+        const isExplicitBudgetDelete = Boolean(
+          explicitDeleteBudgetIds?.has(oldId) || pendingDeletedBudgetIds.has(oldId)
+        );
+        const shouldDeleteBudget = allowDeletes || isExplicitBudgetDelete;
+        if (!shouldDeleteBudget) continue;
+        if (!perms.canManageBudgets) {
+          if (isExplicitBudgetDelete) {
+            skippedPermissionItems.push({
+              kind: 'budget_delete',
+              id: oldId,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${oldId}`,
+              label: `刪除預算科目（${oldId}）`,
+              reason: `帳號（${currentAccess.currentEmail}）無「預算科目管理」權限，雲端預算未刪除`,
+              fpKey: `budget_delete::${oldId}`
             });
-            ops.push({
-              kind: 'meta',
-              id: 'workspace',
-              path: `${wsPrefix}/meta/workspace`,
-              opType: OperationType.UPDATE,
-              apply: (batch) => {
-                batch.update(metaRef, metaUpdatePayload);
-              },
-              onSuccess: () => {
-                cloudMetaSnapshot = {
-                  ...cloudMetaSnapshot,
+          }
+          continue;
+        }
+        ops.push({
+          kind: 'delete_budget',
+          id: oldId,
+          path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${oldId}`,
+          opType: OperationType.DELETE,
+          apply: (batch) => {
+            batch.delete(doc(budgetsCol, oldId));
+          },
+          onSuccess: () => {
+            cloudBudgetFingerprints.delete(oldId);
+            cloudBudgetRollupFingerprints.delete(oldId);
+            cloudBudgetsMap.delete(oldId);
+            budgetCloudMetaMap.delete(oldId);
+          }
+        });
+      }
+
+      if (explicitDeleteBudgetIds && explicitDeleteBudgetIds.size > 0) {
+        const orphanBudgetDeleteIds = Array.from(explicitDeleteBudgetIds).filter(
+          (id) => !localBudgetIds.has(id) && !cloudBudgetFingerprints.has(id)
+        );
+        if (orphanBudgetDeleteIds.length > 0) {
+          clearPendingDeletedBudgetIds(orphanBudgetDeleteIds);
+        }
+      }
+
+      // 3. Diff Case_History（新增、變更、刪除稽核紀錄皆依權限寫入）
+      const canCreateHistory =
+        perms.canDeleteCase || perms.canCreateCase || perms.canEditAllCases || perms.canEditOwnCases;
+      for (const h of snapshot.caseHistory) {
+        const docId = sanitizeDocId(h.id);
+        if (!cloudHistoryIds.has(docId)) {
+          if (currentAccess.role !== 'admin' && knownLocalHistoryIdsAtHydration.has(docId)) {
+            continue;
+          }
+          if (!canCreateHistory) {
+            if (!knownLocalHistoryIdsAtHydration.has(docId)) {
+              skippedPermissionItems.push({
+                kind: 'history_create',
+                id: docId,
+                path: `${wsPrefix}/${TEAM_COLLECTIONS.HISTORY}/${docId}`,
+                label: `寫入案件異動歷程「${h.caseNumber}」`,
+                reason: `帳號（${currentAccess.currentEmail}）無案件稽核歷程寫入權限`,
+                fpKey: `history::${docId}`
+              });
+            }
+            continue;
+          }
+          ops.push({
+            kind: 'history',
+            id: docId,
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.HISTORY}/${docId}`,
+            opType: OperationType.CREATE,
+            nonCritical: true,
+            apply: (batch) => {
+              batch.set(
+                doc(historyCol, docId),
+                serializeTeamHistoryForFirestore({ ...h, id: docId })
+              );
+            },
+            fallbackRetry: async () => {
+              if (currentAccess.role !== 'admin') return false;
+              const snap = await getDocServerFirst(doc(historyCol, docId));
+              return snap.exists();
+            },
+            onSuccess: () => {
+              cloudHistoryIds.add(docId);
+            }
+          });
+        }
+      }
+
+      // 4. Diff Workspace_Meta（僅具匯出／系統設定權限者同步更新全域 Workspace_Meta，避免承辦人誤觸權限錯誤）
+      const nextSheet = clampString(snapshot.sheetUrl, 1000);
+      const nextDriveAt = clampString(snapshot.lastDriveSyncAt, 100);
+      if (
+        perms.canExportWorkspace &&
+        (nextSheet !== cloudMetaSnapshot.sheetUrl ||
+          nextDriveAt !== cloudMetaSnapshot.lastDriveSyncAt)
+      ) {
+        currentReadPath = `${wsPrefix}/${TEAM_COLLECTIONS.META}/workspace`;
+        const metaSnap = await getDocServerFirst(metaRef);
+        if (metaSnap.exists()) {
+          const metaData = metaSnap.data() as Record<string, unknown>;
+          const metaUpdatePayload = stripUndefinedDeep({
+            ...(currentAccess.role === 'admin' && metaData.workspaceId !== TEAM_WORKSPACE_ID
+              ? { workspaceId: TEAM_WORKSPACE_ID }
+              : {}),
+            ...(typeof metaData.initialized !== 'boolean' ? { initialized: true } : {}),
+            schemaVersion: 2,
+            sheetUrl: nextSheet,
+            lastDriveSyncAt: nextDriveAt,
+            serverUpdatedAt: serverTimestamp()
+          });
+          ops.push({
+            kind: 'meta',
+            id: 'workspace',
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.META}/workspace`,
+            opType: OperationType.UPDATE,
+            apply: (batch) => {
+              batch.update(metaRef, metaUpdatePayload);
+            },
+            onSuccess: () => {
+              cloudMetaSnapshot = {
+                ...cloudMetaSnapshot,
+                sheetUrl: nextSheet,
+                lastDriveSyncAt: nextDriveAt
+              };
+            }
+          });
+        } else if (currentAccess.role === 'admin') {
+          ops.push({
+            kind: 'meta',
+            id: 'workspace',
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.META}/workspace`,
+            opType: OperationType.CREATE,
+            apply: (batch) => {
+              batch.set(
+                metaRef,
+                stripUndefinedDeep({
+                  workspaceId: TEAM_WORKSPACE_ID,
+                  initialized: true,
+                  schemaVersion: 2,
                   sheetUrl: nextSheet,
-                  lastDriveSyncAt: nextDriveAt
-                };
-              }
-            });
-          } else if (currentAccess.role === 'admin') {
-            ops.push({
-              kind: 'meta',
-              id: 'workspace',
-              path: `${wsPrefix}/meta/workspace`,
-              opType: OperationType.CREATE,
-              apply: (batch) => {
-                batch.set(
-                  metaRef,
-                  stripUndefinedDeep({
-                    workspaceId: TEAM_WORKSPACE_ID,
-                    initialized: true,
-                    sheetUrl: nextSheet,
-                    lastDriveSyncAt: nextDriveAt,
-                    serverCreatedAt: serverTimestamp(),
-                    serverUpdatedAt: serverTimestamp()
-                  })
-                );
-              },
-              onSuccess: () => {
-                cloudMetaSnapshot = {
-                  ...cloudMetaSnapshot,
-                  sheetUrl: nextSheet,
-                  lastDriveSyncAt: nextDriveAt
-                };
-              }
-            });
-          }
+                  lastDriveSyncAt: nextDriveAt,
+                  serverCreatedAt: serverTimestamp(),
+                  serverUpdatedAt: serverTimestamp()
+                })
+              );
+            },
+            onSuccess: () => {
+              cloudMetaSnapshot = {
+                ...cloudMetaSnapshot,
+                sheetUrl: nextSheet,
+                lastDriveSyncAt: nextDriveAt
+              };
+            }
+          });
         }
       }
 
-      const activeOps = skipBlockedPermissionOps
-        ? ops.filter((op) => {
-            const fpKey = op.opFingerprint || op.committedFp || 'blocked';
-            return blockedPermissionOps.get(op.path) !== fpKey;
-          })
-        : ops;
+      // 5. 若有實質異動，一併更新關聯 Budget_Master 彙算數值與 Visual_Dashboard/summary
+      if (ops.length > 0) {
+        enqueueDashboardAndBudgetRollupOps(ops, snapshot.cases, snapshot.budgets, queuedBudgetIds);
+      }
+
+      const blockedParentCaseIds = new Set<string>();
+      let hasBlockedCriticalOps = false;
+      const candidateActiveOps = ops.filter((op) => {
+        if (op.nonCritical && ignoredNonCriticalPaths.has(op.path)) {
+          return false;
+        }
+        if (skipBlockedPermissionOps) {
+          const fpKey = op.opFingerprint || op.committedFp || 'blocked';
+          const isBlocked = blockedPermissionOps.get(op.path) === fpKey;
+          if (isBlocked) {
+            if (!op.nonCritical) {
+              hasBlockedCriticalOps = true;
+            }
+            if (op.kind === 'case') {
+              blockedParentCaseIds.add(sanitizeDocId(op.id));
+            }
+            return false;
+          }
+        }
+        return true;
+      });
+      const activeCaseOpIds = new Set(
+        candidateActiveOps
+          .filter((op) => op.kind === 'case')
+          .map((op) => sanitizeDocId(op.id))
+      );
+      const activeOps = candidateActiveOps.filter((op) => {
+        if ((op.kind === 'timeline' || op.kind === 'payment') && op.parentCaseId) {
+          const parentId = sanitizeDocId(op.parentCaseId);
+          if (blockedParentCaseIds.has(parentId)) {
+            return false;
+          }
+          if (
+            !activeCaseOpIds.has(parentId) &&
+            !caseCloudMetaMap.has(parentId) &&
+            !cloudMasterCaseMap.has(parentId)
+          ) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      const activeSkippedItems = skipBlockedPermissionOps
+        ? skippedPermissionItems.filter((item) => blockedPermissionOps.get(item.path) !== item.fpKey)
+        : skippedPermissionItems;
+
+      const stripFpKey = (
+        items: Array<SkippedPermissionItem & { fpKey: string }>
+      ): SkippedPermissionItem[] => items.map(({ fpKey: _fpKey, ...rest }) => rest);
+
+      const reportSkippedPermissionSummary = (
+        items: Array<SkippedPermissionItem & { fpKey: string }>,
+        newlyBlocked: Array<SkippedPermissionItem & { fpKey: string }>
+      ): string => {
+        const first = items[0];
+        const summary =
+          items.length === 1
+            ? `${first.label}：${first.reason}`
+            : `共 ${items.length} 筆異動因帳號權限不足未寫入雲端（例如 ${first.label}：${first.reason}）`;
+
+        newlyBlocked.forEach((item) => {
+          blockedPermissionOps.set(item.path, item.fpKey);
+        });
+
+        if (newlyBlocked.length > 0 || !skipBlockedPermissionOps) {
+          const target = newlyBlocked[0] || first;
+          const opType =
+            target.kind === 'case_create' || target.kind === 'history_create'
+              ? OperationType.CREATE
+              : target.kind === 'case_delete' || target.kind === 'budget_delete'
+                ? OperationType.DELETE
+                : OperationType.UPDATE;
+          emitDiagnostics({
+            status: 'error',
+            lastError: `Missing or insufficient permissions. ${summary}`,
+            lastErrorOperation: opType,
+            lastErrorPath: target.path
+          });
+          const now = Date.now();
+          const errKey = `perm_skip::${target.path}::${summary}`;
+          if (errKey !== lastNotifiedErrorKey || now - lastNotifiedErrorAt > 8000) {
+            lastNotifiedErrorKey = errKey;
+            lastNotifiedErrorAt = now;
+            callbacks.onSyncError(`權限不足無法寫入雲端：${summary}`, false);
+          }
+        }
+        return summary;
+      };
 
       if (activeOps.length === 0) {
-        if (ops.length > 0 && blockedPermissionOps.size > 0) {
+        if (alreadySyncedCaseIds.length > 0) {
+          clearPendingDirtyCaseIds(alreadySyncedCaseIds);
+        }
+        if (alreadySyncedBudgetIds.length > 0) {
+          clearPendingDirtyBudgetIds(alreadySyncedBudgetIds);
+        }
+        if (skippedPermissionItems.length > 0) {
+          const summary = reportSkippedPermissionSummary(
+            skippedPermissionItems,
+            activeSkippedItems
+          );
+          return {
+            uploadedCases: 0,
+            uploadedBudgets: 0,
+            error: summary,
+            isPermissionBlocked: true,
+            skippedPermissionItems: stripFpKey(skippedPermissionItems)
+          };
+        }
+        if (hasBlockedCriticalOps && blockedPermissionOps.size > 0) {
           return {
             uploadedCases: 0,
             uploadedBudgets: 0,
@@ -2646,9 +5284,13 @@ export async function startFirestoreWorkspaceSync(
             isPermissionBlocked: true
           };
         }
-        if (alreadySyncedCaseIds.length > 0) {
-          clearPendingDirtyCaseIds(alreadySyncedCaseIds);
-        }
+        emitDiagnostics({
+          status: 'synced',
+          lastSuccessAt: new Date().toISOString(),
+          lastError: '',
+          lastErrorOperation: undefined,
+          lastErrorPath: undefined
+        });
         return { uploadedCases: 0, uploadedBudgets: 0 };
       }
 
@@ -2661,23 +5303,66 @@ export async function startFirestoreWorkspaceSync(
         getLocalSnapshot().cases.map((c) => [sanitizeDocId(c.id), c])
       );
       const idsToClear = [...alreadySyncedCaseIds];
+      const deletedCaseIdsToClear: string[] = [];
+      const dirtyBudgetIdsToClear = [...alreadySyncedBudgetIds];
+      const deletedBudgetIdsToClear: string[] = [];
       succeededOps.forEach((op) => {
         if (op.kind === 'case' && op.dirtyCaseId) {
           const latestLocal = latestLocalById.get(op.dirtyCaseId);
-          if (!latestLocal || computeCaseFingerprint(latestLocal) === op.committedFp) {
+          if (!latestLocal) {
             idsToClear.push(op.dirtyCaseId);
+          } else {
+            const latestFp = computeCaseFingerprint(latestLocal);
+            if (
+              latestFp === op.committedFp ||
+              (op.committedEffectiveFp && latestFp === op.committedEffectiveFp)
+            ) {
+              idsToClear.push(op.dirtyCaseId);
+            }
           }
+        } else if (op.kind === 'delete_case') {
+          deletedCaseIdsToClear.push(op.id);
+        } else if (op.kind === 'budget') {
+          dirtyBudgetIdsToClear.push(op.id);
+        } else if (op.kind === 'delete_budget') {
+          deletedBudgetIdsToClear.push(op.id);
         }
       });
       if (idsToClear.length > 0) {
         clearPendingDirtyCaseIds(idsToClear);
       }
+      if (deletedCaseIdsToClear.length > 0) {
+        clearPendingDeletedCaseIds(deletedCaseIdsToClear);
+      }
+      if (dirtyBudgetIdsToClear.length > 0) {
+        clearPendingDirtyBudgetIds(dirtyBudgetIdsToClear);
+      }
+      if (deletedBudgetIdsToClear.length > 0) {
+        clearPendingDeletedBudgetIds(deletedBudgetIdsToClear);
+      }
 
-      const uploadedCases = succeededOps.filter((o) => o.kind === 'case').length;
-      const uploadedBudgets = succeededOps.filter((o) => o.kind === 'budget').length;
+      const uploadedCases = succeededOps.filter(
+        (o) => o.kind === 'case' || o.kind === 'delete_case'
+      ).length;
+      const uploadedBudgets = succeededOps.filter(
+        (o) => o.kind === 'budget' || o.kind === 'delete_budget'
+      ).length;
 
       if (failedOps.length === 0) {
-        if (ops.length > activeOps.length) {
+        if (skippedPermissionItems.length > 0) {
+          const summary = reportSkippedPermissionSummary(
+            skippedPermissionItems,
+            activeSkippedItems
+          );
+          return {
+            uploadedCases,
+            uploadedBudgets,
+            error: summary,
+            isPermissionBlocked: true,
+            skippedPermissionItems: stripFpKey(skippedPermissionItems)
+          };
+        }
+        if (hasBlockedCriticalOps && blockedPermissionOps.size > 0) {
           return {
             uploadedCases,
             uploadedBudgets,
@@ -2701,7 +5386,9 @@ export async function startFirestoreWorkspaceSync(
         uploadedCases,
         uploadedBudgets,
         error: errMsg,
-        isPermissionBlocked: failedOps.some((f) => isPermissionDeniedError(f.error))
+        isPermissionBlocked: failedOps.some((f) => isPermissionDeniedError(f.error)),
+        skippedPermissionItems:
+          skippedPermissionItems.length > 0 ? stripFpKey(skippedPermissionItems) : undefined
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2718,12 +5405,18 @@ export async function startFirestoreWorkspaceSync(
 
   const runSerializedPush = (
     snapshot: RepositorySnapshot,
-    options?: { allowDeletes?: boolean; skipBlockedPermissionOps?: boolean }
+    options?: {
+      allowDeletes?: boolean;
+      explicitDeleteCaseIds?: Set<string>;
+      explicitDeleteBudgetIds?: Set<string>;
+      skipBlockedPermissionOps?: boolean;
+    }
   ): Promise<{
     uploadedCases: number;
     uploadedBudgets: number;
     error?: string;
     isPermissionBlocked?: boolean;
+    skippedPermissionItems?: SkippedPermissionItem[];
   }> => {
     const next = pushQueue.then(
       () => pushDiffInternal(snapshot, options),
@@ -2761,48 +5454,64 @@ export async function startFirestoreWorkspaceSync(
       }
 
       blockedPermissionOps.clear();
+      ignoredNonCriticalPaths.clear();
       if (!hasHydratedWorkspaceData) {
         await attachWorkspaceListeners(currentAccess);
       }
 
-      // 先向上同步本機新增／異動（非破壞性，不刪除雲端既有項目），再強制向伺服器重新拉取完整狀態
       const pushRes = await runSerializedPush(snapshot, {
         allowDeletes: false,
+        explicitDeleteCaseIds: loadPendingDeletedCaseIds(),
+        explicitDeleteBudgetIds: loadPendingDeletedBudgetIds(),
         skipBlockedPermissionOps: false
       });
+
       try {
-        const [casesSnap, budgetsSnap] = await Promise.all([
-          getDocsServerFirst(query(casesCol, where('workspaceId', '==', TEAM_WORKSPACE_ID))),
-          getDocsServerFirst(query(budgetsCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)))
-        ]);
-        const latestCases: ProcurementCase[] = [];
-        casesSnap.forEach((d) => {
-          const data = d.data();
-          caseCreatedAtMap.set(d.id, data.serverCreatedAt);
-          caseCreatorMap.set(d.id, {
-            createdByUid: typeof data.createdByUid === 'string' ? data.createdByUid : undefined,
-            createdByEmail: typeof data.createdByEmail === 'string' ? data.createdByEmail : undefined
+        const isAdminRole = currentAccess.role === 'admin';
+        const [{ initialCases: latestCases, initialBudgets: latestBudgets }, legacyCollections] =
+          await Promise.all([
+            loadNormalizedWorkspaceState(false),
+            loadLegacyCollectionsData(isAdminRole).catch(() => null)
+          ]);
+
+        const fallbackMerged = mergeMissingLegacyIntoNormalized({
+          baseCases: latestCases,
+          baseBudgets: latestBudgets,
+          history: snapshot.caseHistory || [],
+          legacyCases: legacyCollections?.legacyCases || [],
+          legacyBudgets: legacyCollections?.legacyBudgets || []
+        });
+
+        let finalPullCases = fallbackMerged.mergedCases;
+        const canCollaborateAll = Boolean(
+          isAdminRole ||
+            currentAccess.role === 'handler' ||
+            currentAccess.permissions.canEditAllCases
+        );
+        if (!canCollaborateAll) {
+          const presentIds = new Set(finalPullCases.map((c) => sanitizeDocId(c.id)));
+          const readOnlyOtherCases = (snapshot.cases || []).filter((c) => {
+            const cId = sanitizeDocId(c.id);
+            if (presentIds.has(cId)) return false;
+            const cCreator = normalizeEmail(c.createdByEmail);
+            const cAssignee = normalizeEmail(c.assignedToEmail);
+            return Boolean(cCreator || cAssignee) && cCreator !== userEmail && cAssignee !== userEmail;
           });
-          const clean = stripFirestoreSystemFields(data) as ProcurementCase;
-          cloudCaseFingerprints.set(d.id, computeCaseFingerprint(clean));
-          latestCases.push(clean);
-        });
-        const latestBudgets: BudgetItem[] = [];
-        budgetsSnap.forEach((d) => {
-          const data = d.data();
-          budgetCreatedAtMap.set(d.id, data.serverCreatedAt);
-          const clean = stripFirestoreSystemFields(data) as BudgetItem;
-          cloudBudgetFingerprints.set(d.id, computeBudgetFingerprint(clean));
-          latestBudgets.push(clean);
-        });
+          if (readOnlyOtherCases.length > 0) {
+            finalPullCases = [...finalPullCases, ...readOnlyOtherCases];
+          }
+        }
+        const finalPullBudgets = fallbackMerged.mergedBudgets;
+
         if (!pushRes.error) {
-          callbacks.onCasesSnapshot(latestCases);
-          callbacks.onBudgetsSnapshot(latestBudgets);
+          clearAllPendingCloudChanges();
+          callbacks.onCasesSnapshot(finalPullCases);
+          callbacks.onBudgetsSnapshot(finalPullBudgets);
           emitDiagnostics({
             status: 'synced',
             metaInitialized: true,
-            cloudCasesCount: latestCases.length,
-            cloudBudgetsCount: latestBudgets.length,
+            cloudCasesCount: finalPullCases.length,
+            cloudBudgetsCount: finalPullBudgets.length,
             lastSuccessAt: new Date().toISOString(),
             lastError: '',
             lastErrorOperation: undefined,
@@ -2812,9 +5521,10 @@ export async function startFirestoreWorkspaceSync(
         return {
           uploadedCases: pushRes.uploadedCases,
           uploadedBudgets: pushRes.uploadedBudgets,
-          cloudCases: latestCases.length,
-          cloudBudgets: latestBudgets.length,
-          error: pushRes.error
+          cloudCases: finalPullCases.length,
+          cloudBudgets: finalPullBudgets.length,
+          error: pushRes.error,
+          skippedPermissionItems: pushRes.skippedPermissionItems
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2845,15 +5555,15 @@ export async function startFirestoreWorkspaceSync(
       }
       try {
         blockedPermissionOps.clear();
-        clearPendingDirtyCaseIds();
+        ignoredNonCriticalPaths.clear();
+        clearAllPendingCloudChanges();
         deferredPushSnapshot = null;
-        const [metaSnap, casesSnap, budgetsSnap, historySnap] = await Promise.all([
+        const isAdminRole = currentAccess.role === 'admin';
+        const [metaSnap, normalizedState, legacyCollections, legacyUserSnap] = await Promise.all([
           getDocServerFirst(metaRef),
-          getDocsServerFirst(query(casesCol, where('workspaceId', '==', TEAM_WORKSPACE_ID))),
-          getDocsServerFirst(query(budgetsCol, where('workspaceId', '==', TEAM_WORKSPACE_ID))),
-          currentAccess.role === 'admin'
-            ? getDocsServerFirst(query(historyCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)))
-            : Promise.resolve(null)
+          loadNormalizedWorkspaceState(isAdminRole),
+          loadLegacyCollectionsData(isAdminRole).catch(() => null),
+          isAdminRole ? loadLegacyUserSnapshotIfAny(sanitizeDocId(user.uid)).catch(() => null) : Promise.resolve(null)
         ]);
         if (disposed) {
           return { cloudCases: 0, cloudBudgets: 0, error: '雲端同步連線已釋放' };
@@ -2861,7 +5571,6 @@ export async function startFirestoreWorkspaceSync(
 
         if (metaSnap.exists()) {
           const metaData = metaSnap.data();
-          metaCreatedAt = metaData.serverCreatedAt;
           cloudMetaSnapshot = {
             sheetUrl: typeof metaData.sheetUrl === 'string' ? metaData.sheetUrl : '',
             lastDriveSyncAt:
@@ -2877,76 +5586,46 @@ export async function startFirestoreWorkspaceSync(
             sharedDriveOwnerEmail:
               typeof metaData.sharedDriveOwnerEmail === 'string'
                 ? metaData.sharedDriveOwnerEmail
-                : ''
+                : '',
+            sharedYearFolderIds: sanitizeSharedYearFolderIds(metaData.sharedYearFolderIds)
           };
           callbacks.onMetaSnapshot(cloudMetaSnapshot);
         }
 
-        const latestCases: ProcurementCase[] = [];
-        const nextCaseIds = new Set<string>();
-        casesSnap.forEach((d) => {
-          const data = d.data();
-          caseCreatedAtMap.set(d.id, data.serverCreatedAt);
-          caseCreatorMap.set(d.id, {
-            createdByUid: typeof data.createdByUid === 'string' ? data.createdByUid : undefined,
-            createdByEmail: typeof data.createdByEmail === 'string' ? data.createdByEmail : undefined
-          });
-          const clean = stripFirestoreSystemFields(data) as ProcurementCase;
-          cloudCaseFingerprints.set(d.id, computeCaseFingerprint(clean));
-          nextCaseIds.add(d.id);
-          latestCases.push(clean);
+        const mergedPull = mergeMissingLegacyIntoNormalized({
+          baseCases: normalizedState.initialCases,
+          baseBudgets: normalizedState.initialBudgets,
+          history: normalizedState.initialHistory,
+          legacyCases: legacyCollections?.legacyCases || [],
+          legacyBudgets: legacyCollections?.legacyBudgets || [],
+          personalCases: isAdminRole ? legacyUserSnap?.cases || [] : [],
+          personalBudgets: isAdminRole ? legacyUserSnap?.budgets || [] : []
         });
-        for (const oldId of Array.from(cloudCaseFingerprints.keys())) {
-          if (!nextCaseIds.has(oldId)) {
-            cloudCaseFingerprints.delete(oldId);
-            caseCreatedAtMap.delete(oldId);
-            caseCreatorMap.delete(oldId);
-          }
+
+        if (isAdminRole) {
+          callbacks.onHistorySnapshot(normalizedState.initialHistory);
         }
 
-        const latestBudgets: BudgetItem[] = [];
-        const nextBudgetIds = new Set<string>();
-        budgetsSnap.forEach((d) => {
-          const data = d.data();
-          budgetCreatedAtMap.set(d.id, data.serverCreatedAt);
-          const clean = stripFirestoreSystemFields(data) as BudgetItem;
-          cloudBudgetFingerprints.set(d.id, computeBudgetFingerprint(clean));
-          nextBudgetIds.add(d.id);
-          latestBudgets.push(clean);
-        });
-        for (const oldId of Array.from(cloudBudgetFingerprints.keys())) {
-          if (!nextBudgetIds.has(oldId)) {
-            cloudBudgetFingerprints.delete(oldId);
-            budgetCreatedAtMap.delete(oldId);
-          }
-        }
-
-        if (historySnap) {
-          const latestHistory: CaseHistoryEntry[] = [];
-          cloudHistoryIds.clear();
-          historySnap.forEach((d) => {
-            cloudHistoryIds.add(d.id);
-            latestHistory.push(stripFirestoreSystemFields(d.data()) as CaseHistoryEntry);
-          });
-          latestHistory.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
-          callbacks.onHistorySnapshot(latestHistory);
-        }
-
-        callbacks.onCasesSnapshot(latestCases);
-        callbacks.onBudgetsSnapshot(latestBudgets);
+        callbacks.onCasesSnapshot(mergedPull.mergedCases);
+        callbacks.onBudgetsSnapshot(mergedPull.mergedBudgets);
         emitDiagnostics({
           status: 'synced',
           metaInitialized: metaSnap.exists() ? true : diagnostics.metaInitialized,
-          cloudCasesCount: latestCases.length,
-          cloudBudgetsCount: latestBudgets.length,
+          cloudCasesCount: mergedPull.mergedCases.length,
+          cloudBudgetsCount: mergedPull.mergedBudgets.length,
           lastSuccessAt: new Date().toISOString(),
           lastError: '',
           lastErrorOperation: undefined,
           lastErrorPath: undefined
         });
         return {
-          cloudCases: latestCases.length,
-          cloudBudgets: latestBudgets.length
+          cloudCases: mergedPull.mergedCases.length,
+          cloudBudgets: mergedPull.mergedBudgets.length,
+          cases: mergedPull.mergedCases,
+          budgets: mergedPull.mergedBudgets,
+          sheetUrl: cloudMetaSnapshot.sheetUrl,
+          sharedDriveRootFolderId: cloudMetaSnapshot.sharedDriveRootFolderId,
+          sharedDriveOwnerEmail: cloudMetaSnapshot.sharedDriveOwnerEmail
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2976,6 +5655,7 @@ export async function startFirestoreWorkspaceSync(
       const ops: SyncWriteOp[] = [];
       const syncedCaseItems = new Map<string, ProcurementCase>();
       const trackedIds = new Set<string>();
+      const skippedApproved: SkippedPermissionItem[] = [];
 
       for (const rawCase of approvedCases) {
         const docId = sanitizeDocId(rawCase.id);
@@ -2984,104 +5664,168 @@ export async function startFirestoreWorkspaceSync(
           const allowEdit =
             canUserEditCase(currentAccess, rawCase) ||
             canUserEditBilling(currentAccess, rawCase);
-          if (!allowEdit) continue;
+          if (!allowEdit) {
+            skippedApproved.push({
+              kind: 'case_edit',
+              id: docId,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+              label: `${rawCase.caseNumber} ${rawCase.caseName}`,
+              reason: `帳號（${currentAccess.currentEmail}）無權編輯此採購案件`
+            });
+            continue;
+          }
         } else if (!currentAccess.permissions.canCreateCase) {
+          skippedApproved.push({
+            kind: 'case_create',
+            id: docId,
+            path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+            label: `${rawCase.caseNumber} ${rawCase.caseName}`,
+            reason: `帳號（${currentAccess.currentEmail}）無「新增採購案」權限`
+          });
           continue;
         }
 
-        let existingCreatedAt = isExisting ? caseCreatedAtMap.get(docId) : undefined;
+        let existingMeta = isExisting ? caseCloudMetaMap.get(docId) : undefined;
         let existingCreator = isExisting ? caseCreatorMap.get(docId) : undefined;
+        let missingOnServer = !isExisting;
 
-        if (isExisting && (!isFirestoreTimestamp(existingCreatedAt) || !existingCreator?.createdByUid || !existingCreator?.createdByEmail)) {
+        if (
+          isExisting &&
+          (!existingMeta ||
+            !existingMeta.hasValidServerCreatedAt ||
+            !existingMeta.createdByUid ||
+            !existingMeta.createdByEmail)
+        ) {
           try {
             const snap = await getDocServerFirst(doc(casesCol, docId));
             if (snap.exists()) {
-              const snapData = snap.data();
-              if (isFirestoreTimestamp(snapData.serverCreatedAt)) {
-                existingCreatedAt = snapData.serverCreatedAt;
-                caseCreatedAtMap.set(docId, existingCreatedAt);
-              }
+              existingMeta = extractCaseCloudMeta(snap.data());
+              caseCloudMetaMap.set(docId, existingMeta);
               existingCreator = {
-                createdByUid:
-                  typeof snapData.createdByUid === 'string' && snapData.createdByUid.trim()
-                    ? snapData.createdByUid.trim()
-                    : undefined,
-                createdByEmail:
-                  typeof snapData.createdByEmail === 'string' && snapData.createdByEmail.trim()
-                    ? snapData.createdByEmail.trim()
-                    : undefined
+                createdByUid: existingMeta.createdByUid,
+                createdByEmail: existingMeta.createdByEmail,
+                assignedToEmail: existingMeta.assignedToEmail
               };
               caseCreatorMap.set(docId, existingCreator);
+            } else {
+              missingOnServer = true;
+              existingMeta = undefined;
             }
           } catch {
             // 續交由 fallbackRetry 處理
           }
         }
 
-        const normalized: ProcurementCase = isExisting
+        const resolvedBudgetCode = rawCase.budgetItemId
+          ? cloudBudgetsMap.get(sanitizeDocId(rawCase.budgetItemId))?.budgetCode ||
+            rawCase.budgetCode
+          : undefined;
+        const approvedAtIso = new Date().toISOString();
+        const isAdminRole = currentAccess.role === 'admin';
+        const approvedUid = isAdminRole ? rawCase.createdByUid || user.uid : user.uid;
+        const approvedEmail = isAdminRole
+          ? normalizeEmail(rawCase.createdByEmail) || userEmail
+          : userEmail;
+        const normalized: ProcurementCase = !missingOnServer
           ? {
               ...rawCase,
               id: docId,
+              budgetCode: resolvedBudgetCode,
+              updatedAt: approvedAtIso,
               createdByUid: existingCreator?.createdByUid || rawCase.createdByUid,
               createdByEmail: existingCreator?.createdByEmail || rawCase.createdByEmail
             }
           : {
               ...rawCase,
               id: docId,
-              createdByUid: user.uid,
-              createdByEmail: userEmail,
-              createdByName: rawCase.createdByName || user.displayName || userEmail.split('@')[0]
+              budgetCode: resolvedBudgetCode,
+              updatedAt: approvedAtIso,
+              createdByUid: approvedUid,
+              createdByEmail: approvedEmail,
+              createdByName:
+                rawCase.createdByName || user.displayName || approvedEmail.split('@')[0]
             };
 
         let effectiveCase = normalized;
         let effectiveFp = computeCaseFingerprint(normalized);
-        let effectiveCreator = isExisting
+        let effectiveCreator = !missingOnServer
           ? existingCreator || {
               createdByUid: normalized.createdByUid,
               createdByEmail: normalized.createdByEmail
             }
-          : { createdByUid: user.uid, createdByEmail: userEmail };
+          : { createdByUid: approvedUid, createdByEmail: approvedEmail };
+        let nextMeta: ExistingCloudCaseMeta = {
+          hasValidServerCreatedAt: true,
+          createdByUid: effectiveCreator.createdByUid,
+          createdByEmail: effectiveCreator.createdByEmail,
+          assignedToEmail: normalized.assignedToEmail,
+          budgetCode: resolvedBudgetCode,
+          id: docId,
+          workspaceId: TEAM_WORKSPACE_ID,
+          keys: Object.keys(
+            serializeTeamCaseForFirestore(
+              normalized,
+              user,
+              undefined,
+              undefined,
+              resolvedBudgetCode
+            )
+          )
+        };
 
         trackedIds.add(docId);
         inFlightDirtyCaseIds.add(docId);
         ops.push({
           kind: 'case',
           id: docId,
-          path: `${wsPrefix}/cases/${docId}`,
-          opType: OperationType.WRITE,
+          path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${docId}`,
+          opType: missingOnServer ? OperationType.WRITE : OperationType.UPDATE,
           dirtyCaseId: docId,
           committedFp: effectiveFp,
           apply: (batch) => {
-            batch.set(
-              doc(casesCol, docId),
-              serializeTeamCaseForFirestore(
+            const ref = doc(casesCol, docId);
+            if (!missingOnServer && existingMeta) {
+              const built = buildTeamCaseUpdatePayload({
+                caseItem: normalized,
+                fallbackUser: user,
+                existingMeta,
+                access: currentAccess,
+                resolvedBudgetCode
+              });
+              nextMeta = built.nextMeta;
+              batch.update(ref, built.payload);
+            } else {
+              const serializedCreate = serializeTeamCaseChecked(
                 normalized,
                 user,
-                existingCreatedAt,
-                isExisting ? existingCreator : undefined
-              )
-            );
+                undefined,
+                undefined,
+                resolvedBudgetCode,
+                'Case_Master commit create'
+              );
+              nextMeta = {
+                hasValidServerCreatedAt: true,
+                createdByUid: approvedUid,
+                createdByEmail: approvedEmail,
+                assignedToEmail: normalized.assignedToEmail,
+                budgetCode: resolvedBudgetCode,
+                id: docId,
+                workspaceId: TEAM_WORKSPACE_ID,
+                keys: Object.keys(serializedCreate)
+              };
+              batch.set(ref, serializedCreate);
+            }
           },
           fallbackRetry: async () => {
             const ref = doc(casesCol, docId);
             const snap = await getDocServerFirst(ref);
             if (snap.exists()) {
-              const snapData = snap.data();
-              const serverCreated = isFirestoreTimestamp(snapData.serverCreatedAt)
-                ? snapData.serverCreatedAt
-                : undefined;
-              if (serverCreated) {
-                caseCreatedAtMap.set(docId, serverCreated);
-              }
+              const snapMeta = extractCaseCloudMeta(snap.data());
+              caseCloudMetaMap.set(docId, snapMeta);
               const serverCreator = {
-                createdByUid:
-                  typeof snapData.createdByUid === 'string' && snapData.createdByUid.trim()
-                    ? snapData.createdByUid.trim()
-                    : undefined,
-                createdByEmail:
-                  typeof snapData.createdByEmail === 'string' && snapData.createdByEmail.trim()
-                    ? snapData.createdByEmail.trim()
-                    : undefined
+                createdByUid: snapMeta.createdByUid,
+                createdByEmail: snapMeta.createdByEmail,
+                assignedToEmail: snapMeta.assignedToEmail
               };
               caseCreatorMap.set(docId, serverCreator);
               effectiveCreator = {
@@ -3094,30 +5838,74 @@ export async function startFirestoreWorkspaceSync(
                 createdByEmail: serverCreator.createdByEmail || normalized.createdByEmail
               };
               effectiveFp = computeCaseFingerprint(effectiveCase);
-              await setDoc(
+              nextMeta = await updateOrRepairTeamCaseDoc({
                 ref,
-                serializeTeamCaseForFirestore(effectiveCase, user, serverCreated, serverCreator)
-              );
+                caseItem: effectiveCase,
+                fallbackUser: user,
+                existingMeta: snapMeta,
+                access: currentAccess,
+                resolvedBudgetCode
+              });
               return true;
             }
+            const fallbackUid = isAdminRole ? normalized.createdByUid || user.uid : user.uid;
+            const fallbackEmail = isAdminRole
+              ? normalizeEmail(normalized.createdByEmail) || userEmail
+              : userEmail;
             const createCase: ProcurementCase = {
               ...normalized,
-              createdByUid: user.uid,
-              createdByEmail: userEmail,
-              createdByName: normalized.createdByName || user.displayName || userEmail.split('@')[0]
+              createdByUid: fallbackUid,
+              createdByEmail: fallbackEmail,
+              createdByName: normalized.createdByName || user.displayName || fallbackEmail.split('@')[0]
             };
-            effectiveCreator = { createdByUid: user.uid, createdByEmail: userEmail };
+            effectiveCreator = { createdByUid: fallbackUid, createdByEmail: fallbackEmail };
             effectiveCase = createCase;
             effectiveFp = computeCaseFingerprint(createCase);
-            await setDoc(ref, serializeTeamCaseForFirestore(createCase, user));
+            const serializedCreate = serializeTeamCaseChecked(
+              createCase,
+              user,
+              undefined,
+              undefined,
+              resolvedBudgetCode,
+              'Case_Master commit create retry'
+            );
+            nextMeta = {
+              hasValidServerCreatedAt: true,
+              createdByUid: fallbackUid,
+              createdByEmail: fallbackEmail,
+              assignedToEmail: createCase.assignedToEmail,
+              budgetCode: resolvedBudgetCode,
+              id: docId,
+              workspaceId: TEAM_WORKSPACE_ID,
+              keys: Object.keys(serializedCreate)
+            };
+            await setDoc(ref, serializedCreate);
             return true;
           },
           onSuccess: () => {
+            caseCloudMetaMap.set(docId, nextMeta);
             caseCreatorMap.set(docId, effectiveCreator);
+            cloudMasterCaseMap.set(docId, effectiveCase);
             cloudCaseFingerprints.set(docId, effectiveFp);
             syncedCaseItems.set(docId, effectiveCase);
           }
         });
+
+        enqueueChildSyncOpsForCase(ops, normalized, resolvedBudgetCode);
+      }
+
+      if (ops.length > 0) {
+        const localSnap = getLocalSnapshot();
+        const mergedPreviewMap = new Map(
+          getStitchedCloudCases().map((c) => [sanitizeDocId(c.id), c])
+        );
+        approvedCases.forEach((c) => mergedPreviewMap.set(sanitizeDocId(c.id), { ...c, id: sanitizeDocId(c.id) }));
+        enqueueDashboardAndBudgetRollupOps(
+          ops,
+          Array.from(mergedPreviewMap.values()),
+          localSnap.budgets,
+          new Set()
+        );
       }
 
       try {
@@ -3141,10 +5929,22 @@ export async function startFirestoreWorkspaceSync(
           const mergedList = Array.from(mergedMap.values());
           callbacks.onCasesSnapshot(mergedList);
           emitDiagnostics({
-            status: result.failedOps.length === 0 ? 'synced' : 'error',
+            status: result.failedOps.length === 0 && skippedApproved.length === 0 ? 'synced' : 'error',
             cloudCasesCount: mergedList.length,
-            lastSuccessAt: result.failedOps.length === 0 ? new Date().toISOString() : diagnostics.lastSuccessAt,
-            lastError: result.failedOps.length === 0 ? '' : diagnostics.lastError
+            lastSuccessAt:
+              result.failedOps.length === 0 && skippedApproved.length === 0
+                ? new Date().toISOString()
+                : diagnostics.lastSuccessAt,
+            lastError:
+              result.failedOps.length === 0 && skippedApproved.length === 0 ? '' : diagnostics.lastError
+          });
+        } else if (result.failedOps.length === 0 && skippedApproved.length === 0) {
+          emitDiagnostics({
+            status: 'synced',
+            lastSuccessAt: new Date().toISOString(),
+            lastError: '',
+            lastErrorOperation: undefined,
+            lastErrorPath: undefined
           });
         }
 
@@ -3152,8 +5952,27 @@ export async function startFirestoreWorkspaceSync(
           const err = result.failedOps[0].error;
           return {
             uploadedCases: syncedCaseItems.size,
-            failedCases: result.failedOps.length,
+            failedCases: result.failedOps.length + skippedApproved.length,
             error: err instanceof Error ? err.message : String(err)
+          };
+        }
+        if (skippedApproved.length > 0) {
+          const first = skippedApproved[0];
+          const skipMsg =
+            skippedApproved.length === 1
+              ? `${first.label}：${first.reason}`
+              : `共 ${skippedApproved.length} 件採購案因權限不足無法寫入雲端（例如 ${first.label}：${first.reason}）`;
+          emitDiagnostics({
+            status: 'error',
+            lastError: `Missing or insufficient permissions. ${skipMsg}`,
+            lastErrorOperation: OperationType.WRITE,
+            lastErrorPath: first.path
+          });
+          callbacks.onSyncError(`權限不足無法寫入雲端：${skipMsg}`, false);
+          return {
+            uploadedCases: syncedCaseItems.size,
+            failedCases: skippedApproved.length,
+            error: skipMsg
           };
         }
         return { uploadedCases: syncedCaseItems.size, failedCases: 0 };
@@ -3164,9 +5983,14 @@ export async function startFirestoreWorkspaceSync(
     updatePresence: async (activity: WorkspacePresenceActivity) => {
       await writePresenceInternal(activity);
     },
+    getCloudCaseCount: () => cloudMasterCaseMap.size,
     dispose: () => {
       disposed = true;
       deferredPushSnapshot = null;
+      if (stitchEmitTimer) {
+        clearTimeout(stitchEmitTimer);
+        stitchEmitTimer = null;
+      }
       if (presenceTimer) {
         clearInterval(presenceTimer);
         presenceTimer = null;
@@ -3184,7 +6008,7 @@ export async function startFirestoreWorkspaceSync(
   };
 }
 
-/** 新增或更新團隊成員權限（限管理員呼叫） */
+/** 新增或更新團隊成員權限（寫入 Permission_Management 並同步相容舊版 members） */
 export async function upsertTeamMember(
   input: {
     email: string;
@@ -3198,11 +6022,22 @@ export async function upsertTeamMember(
 ): Promise<WorkspaceMember> {
   const normalizedEmail = normalizeEmail(input.email);
   const memberId = emailToMemberDocId(normalizedEmail);
-  const memberRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, 'members', memberId);
-  const path = `workspaces/${TEAM_WORKSPACE_ID}/members/${memberId}`;
+  const memberRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.MEMBERS, memberId);
+  const legacyMemberRef = doc(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    LEGACY_TEAM_COLLECTIONS.MEMBERS,
+    memberId
+  );
+  const path = `workspaces/${TEAM_WORKSPACE_ID}/${TEAM_COLLECTIONS.MEMBERS}/${memberId}`;
 
   try {
-    const existingSnap = await getDoc(memberRef);
+    let existingSnap = await getDoc(memberRef);
+    if (!existingSnap.exists()) {
+      const legacySnap = await getDoc(legacyMemberRef);
+      if (legacySnap.exists()) existingSnap = legacySnap;
+    }
     const nowIso = new Date().toISOString();
     const existingData = existingSnap.exists() ? existingSnap.data() : null;
 
@@ -3221,15 +6056,53 @@ export async function upsertTeamMember(
       updatedAt: nowIso
     };
 
-    await setDoc(
-      memberRef,
-      serializeTeamMemberForFirestore(
-        member,
-        isFirestoreTimestamp(existingData?.serverCreatedAt)
-          ? existingData?.serverCreatedAt
-          : undefined
-      )
-    );
+    const writeMemberDoc = async (ref: DocumentReference<DocumentData, DocumentData>) => {
+      const snap = await getDoc(ref);
+      const data = snap.exists() ? snap.data() : null;
+      const serialized = serializeTeamMemberForFirestore(member, data?.serverCreatedAt);
+      if (snap.exists() && data) {
+        const updatePayload: Record<string, unknown> = {
+          displayName: serialized.displayName,
+          role: serialized.role,
+          status: serialized.status,
+          permissions: serialized.permissions,
+          createdAt: serialized.createdAt,
+          updatedAt: serialized.updatedAt,
+          serverUpdatedAt: serverTimestamp()
+        };
+        if (serialized.title) {
+          updatePayload.title = serialized.title;
+        } else if ('title' in data) {
+          updatePayload.title = deleteField();
+        }
+        if (serialized.addedByEmail) {
+          updatePayload.addedByEmail = serialized.addedByEmail;
+        } else if ('addedByEmail' in data) {
+          updatePayload.addedByEmail = deleteField();
+        }
+        if (data.id !== memberId) updatePayload.id = memberId;
+        if (data.workspaceId !== TEAM_WORKSPACE_ID) {
+          updatePayload.workspaceId = TEAM_WORKSPACE_ID;
+        }
+        if (typeof data.email !== 'string' || data.email.toLowerCase() !== normalizedEmail) {
+          updatePayload.email = normalizedEmail;
+        }
+        if (!isFirestoreTimestamp(data.serverCreatedAt)) {
+          updatePayload.serverCreatedAt = serverTimestamp();
+        }
+        try {
+          await updateDoc(ref, updatePayload);
+        } catch (updateErr) {
+          if (!isPermissionDeniedError(updateErr)) throw updateErr;
+          await setDoc(ref, serializeTeamMemberForFirestore(member));
+        }
+      } else {
+        await setDoc(ref, serializeTeamMemberForFirestore(member));
+      }
+    };
+
+    await writeMemberDoc(memberRef);
+    await writeMemberDoc(legacyMemberRef).catch(() => {});
     return member;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -3242,24 +6115,46 @@ export async function removeTeamMember(memberId: string): Promise<void> {
   if (cleanId === emailToMemberDocId(BOOTSTRAP_ADMIN_EMAIL)) {
     throw new Error('不可移除主系統管理員帳號。');
   }
-  const memberRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, 'members', cleanId);
-  const path = `workspaces/${TEAM_WORKSPACE_ID}/members/${cleanId}`;
+  const memberRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.MEMBERS, cleanId);
+  const legacyMemberRef = doc(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    LEGACY_TEAM_COLLECTIONS.MEMBERS,
+    cleanId
+  );
+  const path = `workspaces/${TEAM_WORKSPACE_ID}/${TEAM_COLLECTIONS.MEMBERS}/${cleanId}`;
   try {
     await deleteDoc(memberRef);
+    await deleteDoc(legacyMemberRef).catch(() => {});
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
 
-/** 即時從雲端讀取團隊共用 Google Drive 主目錄設定（避免 React 狀態尚未同步時誤寫入個人硬碟） */
+/** 即時從雲端讀取團隊共用 Google Drive 主目錄設定（優先 Workspace_Meta，向下相容 meta） */
 export async function fetchSharedTeamDriveMeta(): Promise<TeamWorkspaceDriveConfig | null> {
-  const metaRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, 'meta', 'workspace');
+  const metaRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.META, 'workspace');
+  const legacyMetaRef = doc(
+    db,
+    'workspaces',
+    TEAM_WORKSPACE_ID,
+    LEGACY_TEAM_COLLECTIONS.META,
+    'workspace'
+  );
   try {
     let snap;
     try {
       snap = await getDocFromServer(metaRef);
     } catch {
       snap = await getDoc(metaRef);
+    }
+    if (!snap.exists()) {
+      try {
+        snap = await getDocFromServer(legacyMetaRef);
+      } catch {
+        snap = await getDoc(legacyMetaRef);
+      }
     }
     if (!snap.exists()) return null;
     const data = snap.data() as Record<string, unknown>;
@@ -3274,10 +6169,12 @@ export async function fetchSharedTeamDriveMeta(): Promise<TeamWorkspaceDriveConf
       typeof data.sharedDriveOwnerEmail === 'string' && data.sharedDriveOwnerEmail.trim()
         ? normalizeEmail(data.sharedDriveOwnerEmail)
         : BOOTSTRAP_ADMIN_EMAIL;
+    const sharedYearFolderIds = sanitizeSharedYearFolderIds(data.sharedYearFolderIds);
     return {
       sharedDriveRootFolderId: rootId,
       sharedDriveRootFolderUrl: rootUrl,
-      sharedDriveOwnerEmail: ownerEmail
+      sharedDriveOwnerEmail: ownerEmail,
+      sharedYearFolderIds
     };
   } catch (err) {
     console.warn('讀取團隊共用 Drive 主目錄設定失敗:', err);
@@ -3285,26 +6182,39 @@ export async function fetchSharedTeamDriveMeta(): Promise<TeamWorkspaceDriveConf
   }
 }
 
-/** 儲存團隊共用 Google Drive 主目錄（統一集中至管理員硬碟）設定（限管理員呼叫） */
+/** 儲存團隊共用 Google Drive 主目錄（統一集中至管理員硬碟）與年度唯一資料夾對照表 */
 export async function saveSharedTeamDriveMeta(
   config: TeamWorkspaceDriveConfig
 ): Promise<void> {
-  const metaRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, 'meta', 'workspace');
-  const path = `workspaces/${TEAM_WORKSPACE_ID}/meta/workspace`;
+  const metaRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.META, 'workspace');
+  const path = `workspaces/${TEAM_WORKSPACE_ID}/${TEAM_COLLECTIONS.META}/workspace`;
   try {
     const snap = await getDoc(metaRef);
+    const existingData = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+    const mergedYearFolders = config.sharedYearFolderIds
+      ? sanitizeSharedYearFolderIds({
+          ...sanitizeSharedYearFolderIds(existingData?.sharedYearFolderIds),
+          ...config.sharedYearFolderIds
+        })
+      : sanitizeSharedYearFolderIds(existingData?.sharedYearFolderIds);
+
     const payload = stripUndefinedDeep({
       sharedDriveRootFolderId: clampString(config.sharedDriveRootFolderId, 200),
       sharedDriveRootFolderUrl: clampString(config.sharedDriveRootFolderUrl, 1000),
       sharedDriveOwnerEmail: clampString(normalizeEmail(config.sharedDriveOwnerEmail), 200),
+      ...(Object.keys(mergedYearFolders).length > 0
+        ? { sharedYearFolderIds: mergedYearFolders }
+        : {}),
       serverUpdatedAt: serverTimestamp()
     });
-    if (snap.exists()) {
-      const existingData = snap.data() as Record<string, unknown>;
+    if (snap.exists() && existingData) {
       const updatePayload = stripUndefinedDeep({
         ...payload,
-        ...(existingData.workspaceId ? {} : { workspaceId: TEAM_WORKSPACE_ID }),
-        ...(typeof existingData.initialized === 'boolean' ? {} : { initialized: true }),
+        ...(existingData.workspaceId === TEAM_WORKSPACE_ID ? {} : { workspaceId: TEAM_WORKSPACE_ID }),
+        ...(existingData.initialized === true || existingData.initialized === false
+          ? {}
+          : { initialized: true }),
+        schemaVersion: 2,
         ...(isFirestoreTimestamp(existingData.serverCreatedAt)
           ? {}
           : { serverCreatedAt: serverTimestamp() })
@@ -3316,6 +6226,7 @@ export async function saveSharedTeamDriveMeta(
         stripUndefinedDeep({
           workspaceId: TEAM_WORKSPACE_ID,
           initialized: true,
+          schemaVersion: 2,
           ...payload,
           serverCreatedAt: serverTimestamp()
         })
@@ -3323,5 +6234,33 @@ export async function saveSharedTeamDriveMeta(
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+/** 記錄或補登單一民國年度之唯一標準 Drive 資料夾 ID，避免團隊成員在不同裝置各自重複建立年度資料夾 */
+export async function saveSharedYearFolderMapping(
+  yearLabel: string,
+  yearFolderId: string
+): Promise<void> {
+  const cleanYear = String(yearLabel || '').trim();
+  const cleanFolderId = clampString(String(yearFolderId || '').trim(), 200);
+  if (!/^\d{2,4}$/.test(cleanYear) || !cleanFolderId) return;
+  const metaRef = doc(db, 'workspaces', TEAM_WORKSPACE_ID, TEAM_COLLECTIONS.META, 'workspace');
+  try {
+    const snap = await getDocServerFirst(metaRef);
+    if (!snap.exists()) return;
+    const existingData = snap.data() as Record<string, unknown>;
+    const currentMap = sanitizeSharedYearFolderIds(existingData.sharedYearFolderIds);
+    if (currentMap[cleanYear] === cleanFolderId) return;
+    const nextMap = sanitizeSharedYearFolderIds({
+      ...currentMap,
+      [cleanYear]: cleanFolderId
+    });
+    await updateDoc(metaRef, {
+      sharedYearFolderIds: nextMap,
+      serverUpdatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    console.warn('更新共用年度資料夾對照表失敗（非致命）:', err);
   }
 }

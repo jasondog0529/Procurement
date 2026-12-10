@@ -540,7 +540,7 @@ export function extractFiscalYearFromCaseNumber(
   caseNumber?: string,
   fallbackYear = 116
 ): number {
-  const raw = (caseNumber || '').trim();
+  const raw = (caseNumber || '').trim().replace(/[－—–]/g, '-');
   const rocMatch = raw.match(/^(1\d{2}|\d{2})(?=[\s\-_/]|$)/);
   if (rocMatch) {
     const parsed = Number(rocMatch[1]);

@@ -208,14 +208,14 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                 <span>代入上年度未履約案件</span>
               </button>
             )}
-            {canExportWorkspace && onAuditOtherYearCases && (
+            {(canExportWorkspace || canCreateCase) && onAuditOtherYearCases && (
               <button
                 type="button"
                 onClick={() =>
                   onAuditOtherYearCases(yearFilter === 'all' ? undefined : Number(yearFilter))
                 }
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl font-bold transition-colors whitespace-nowrap"
-                title="掃描 Google Drive 總目錄中指定年度或全部年度之資料夾與總控表，匯入查核他年度採購案"
+                title="掃描團隊共用 Google Drive（採購管理總目錄／年度採購案）與總控表，補齊最新採購案"
               >
                 <FolderSearch className="w-3.5 h-3.5" />
                 <span>
@@ -275,7 +275,10 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                     const linkedBudget = budgets.find(b => b.id === caseItem.budgetItemId);
                     const billingStats = computeCaseReimbursementStats(caseItem);
                     const isEditable = checkEditable(caseItem);
-                    const ownerLabel = caseItem.assignedToName || caseItem.createdByName;
+                    const ownerLabel =
+                      caseItem.assignedToName ||
+                      caseItem.assignedToEmail ||
+                      caseItem.createdByName;
 
                     return (
                       <div

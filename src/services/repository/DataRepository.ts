@@ -6,16 +6,7 @@
  * 2. RemoteApiRepository：標準 RESTful API 遠端連線模式（供後續自架 Node.js / Express / PostgreSQL 伺服器直接對接，UI 零改動即可移植）
  */
 import { BudgetItem, CaseHistoryEntry, ProcurementCase } from '../../types/procurement';
-import {
-  get116StarterProcurementCases,
-  getInitialProcurementCases,
-  migrateCaseToLatestNodes,
-  recalculateCase
-} from '../procurementDefaults';
-import {
-  get116FireTelcomBudgetItems,
-  getInitialBudgetItems
-} from '../budgetDefaults';
+import { migrateCaseToLatestNodes } from '../procurementDefaults';
 
 export type StorageEngineMode = 'local' | 'remote_api';
 
@@ -49,6 +40,16 @@ export interface IDataRepository {
   healthCheck(): Promise<HealthCheckResult>;
 }
 
+export type CloudSyncMode = 'manual_commit' | 'auto_bidirectional';
+
+export interface PendingCloudChangeCounts {
+  dirtyCasesCount: number;
+  deletedCasesCount: number;
+  dirtyBudgetsCount: number;
+  deletedBudgetsCount: number;
+  totalCount: number;
+}
+
 export const STORAGE_KEYS = {
   CASES: 'gov_procurement_cases_v2',
   BUDGETS: 'gov_procurement_budgets_v1',
@@ -58,29 +59,41 @@ export const STORAGE_KEYS = {
   SERVER_CONFIG: 'gov_procurement_server_config_v1',
   SEEDED_116: 'gov_procurement_seeded_116_v1',
   DRIVE_VERIFY_RESET_116: 'gov_procurement_reset_116_node11_v1',
-  PENDING_DIRTY_CASES: 'gov_procurement_pending_dirty_cases_v1'
+  PENDING_DIRTY_CASES: 'gov_procurement_pending_dirty_cases_v1',
+  PENDING_DELETED_CASES: 'gov_procurement_pending_deleted_cases_v1',
+  PENDING_DIRTY_BUDGETS: 'gov_procurement_pending_dirty_budgets_v1',
+  PENDING_DELETED_BUDGETS: 'gov_procurement_pending_deleted_budgets_v1',
+  CLOUD_SYNC_MODE: 'gov_procurement_cloud_sync_mode_v1',
+  CLOUD_SYNC_MODE_V2_MIGRATED: 'gov_procurement_cloud_sync_mode_v2_migrated'
 } as const;
 
 const memoryDirtyCaseIds = new Set<string>();
-const pendingDirtyListeners = new Set<(ids: Set<string>) => void>();
+const memoryDeletedCaseIds = new Set<string>();
+const memoryDirtyBudgetIds = new Set<string>();
+const memoryDeletedBudgetIds = new Set<string>();
+let memoryCloudSyncMode: CloudSyncMode | null = null;
 
-function sanitizeDirtyCaseId(id: string): string {
+const pendingDirtyListeners = new Set<(ids: Set<string>) => void>();
+const pendingCountListeners = new Set<(counts: PendingCloudChangeCounts) => void>();
+const cloudSyncModeListeners = new Set<(mode: CloudSyncMode) => void>();
+
+function sanitizeTrackingId(id: string): string {
   return String(id || '')
     .replace(/[^a-zA-Z0-9_\-]/g, '_')
     .slice(0, 128);
 }
 
-export function loadPendingDirtyCaseIds(): Set<string> {
-  const result = new Set<string>(memoryDirtyCaseIds);
+function loadIdSetFromStore(storageKey: string, memorySet: Set<string>): Set<string> {
+  const result = new Set<string>(memorySet);
   try {
     if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(STORAGE_KEYS.PENDING_DIRTY_CASES);
+      const raw = localStorage.getItem(storageKey);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           parsed.forEach((id) => {
             if (typeof id === 'string' && id.trim()) {
-              result.add(sanitizeDirtyCaseId(id));
+              result.add(sanitizeTrackingId(id));
             }
           });
         }
@@ -90,6 +103,75 @@ export function loadPendingDirtyCaseIds(): Set<string> {
     // ignore storage read errors
   }
   return result;
+}
+
+function persistIdSetToStore(
+  storageKey: string,
+  memorySet: Set<string>,
+  nextSet: Set<string>
+): void {
+  memorySet.clear();
+  nextSet.forEach((id) => memorySet.add(id));
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (nextSet.size === 0) {
+        localStorage.removeItem(storageKey);
+      } else {
+        localStorage.setItem(storageKey, JSON.stringify(Array.from(nextSet)));
+      }
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadPendingDirtyCaseIds(): Set<string> {
+  return loadIdSetFromStore(STORAGE_KEYS.PENDING_DIRTY_CASES, memoryDirtyCaseIds);
+}
+
+export function loadPendingDeletedCaseIds(): Set<string> {
+  return loadIdSetFromStore(STORAGE_KEYS.PENDING_DELETED_CASES, memoryDeletedCaseIds);
+}
+
+export function loadPendingDirtyBudgetIds(): Set<string> {
+  return loadIdSetFromStore(STORAGE_KEYS.PENDING_DIRTY_BUDGETS, memoryDirtyBudgetIds);
+}
+
+export function loadPendingDeletedBudgetIds(): Set<string> {
+  return loadIdSetFromStore(STORAGE_KEYS.PENDING_DELETED_BUDGETS, memoryDeletedBudgetIds);
+}
+
+export function loadPendingCloudChangeCounts(): PendingCloudChangeCounts {
+  const dirtyCases = loadPendingDirtyCaseIds();
+  const deletedCases = loadPendingDeletedCaseIds();
+  const dirtyBudgets = loadPendingDirtyBudgetIds();
+  const deletedBudgets = loadPendingDeletedBudgetIds();
+  return {
+    dirtyCasesCount: dirtyCases.size,
+    deletedCasesCount: deletedCases.size,
+    dirtyBudgetsCount: dirtyBudgets.size,
+    deletedBudgetsCount: deletedBudgets.size,
+    totalCount: dirtyCases.size + deletedCases.size + dirtyBudgets.size + deletedBudgets.size
+  };
+}
+
+function notifyPendingSubscribers(): void {
+  const dirtyCasesSnapshot = loadPendingDirtyCaseIds();
+  pendingDirtyListeners.forEach((listener) => {
+    try {
+      listener(new Set(dirtyCasesSnapshot));
+    } catch {
+      // ignore listener errors
+    }
+  });
+  const counts = loadPendingCloudChangeCounts();
+  pendingCountListeners.forEach((listener) => {
+    try {
+      listener({ ...counts });
+    } catch {
+      // ignore listener errors
+    }
+  });
 }
 
 export function subscribePendingDirtyCaseIds(
@@ -102,66 +184,276 @@ export function subscribePendingDirtyCaseIds(
   };
 }
 
-function persistPendingDirtyCaseIds(nextSet: Set<string>): void {
-  memoryDirtyCaseIds.clear();
-  nextSet.forEach((id) => memoryDirtyCaseIds.add(id));
-  try {
-    if (typeof localStorage !== 'undefined') {
-      if (nextSet.size === 0) {
-        localStorage.removeItem(STORAGE_KEYS.PENDING_DIRTY_CASES);
-      } else {
-        localStorage.setItem(
-          STORAGE_KEYS.PENDING_DIRTY_CASES,
-          JSON.stringify(Array.from(nextSet))
-        );
-      }
-    }
-  } catch {
-    // ignore storage quota errors
-  }
-  const snapshotCopy = new Set(nextSet);
-  pendingDirtyListeners.forEach((listener) => {
-    try {
-      listener(snapshotCopy);
-    } catch {
-      // ignore listener errors
-    }
-  });
+export function subscribePendingCloudChangeCounts(
+  listener: (counts: PendingCloudChangeCounts) => void
+): () => void {
+  pendingCountListeners.add(listener);
+  listener(loadPendingCloudChangeCounts());
+  return () => {
+    pendingCountListeners.delete(listener);
+  };
 }
 
 export function markPendingDirtyCaseIds(caseIds: string[]): void {
   if (!caseIds || caseIds.length === 0) return;
-  const current = loadPendingDirtyCaseIds();
+  const currentDirty = loadPendingDirtyCaseIds();
+  const currentDeleted = loadPendingDeletedCaseIds();
   let changed = false;
+  let deletedChanged = false;
   caseIds.forEach((id) => {
-    const clean = sanitizeDirtyCaseId(id);
-    if (clean && !current.has(clean)) {
-      current.add(clean);
+    const clean = sanitizeTrackingId(id);
+    if (!clean) return;
+    if (!currentDirty.has(clean)) {
+      currentDirty.add(clean);
       changed = true;
+    }
+    if (currentDeleted.delete(clean)) {
+      deletedChanged = true;
     }
   });
   if (changed) {
-    persistPendingDirtyCaseIds(current);
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_CASES, memoryDirtyCaseIds, currentDirty);
+  }
+  if (deletedChanged) {
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DELETED_CASES, memoryDeletedCaseIds, currentDeleted);
+  }
+  if (changed || deletedChanged) {
+    notifyPendingSubscribers();
   }
 }
 
 export function clearPendingDirtyCaseIds(caseIds?: string[]): void {
   if (!caseIds) {
-    persistPendingDirtyCaseIds(new Set());
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_CASES, memoryDirtyCaseIds, new Set());
+    notifyPendingSubscribers();
     return;
   }
   if (caseIds.length === 0) return;
   const current = loadPendingDirtyCaseIds();
   let changed = false;
   caseIds.forEach((id) => {
-    const clean = sanitizeDirtyCaseId(id);
+    const clean = sanitizeTrackingId(id);
     if (clean && current.delete(clean)) {
       changed = true;
     }
   });
   if (changed) {
-    persistPendingDirtyCaseIds(current);
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_CASES, memoryDirtyCaseIds, current);
+    notifyPendingSubscribers();
   }
+}
+
+export function markPendingDeletedCaseIds(caseIds: string[]): void {
+  if (!caseIds || caseIds.length === 0) return;
+  const currentDeleted = loadPendingDeletedCaseIds();
+  const currentDirty = loadPendingDirtyCaseIds();
+  let deletedChanged = false;
+  let dirtyChanged = false;
+  caseIds.forEach((id) => {
+    const clean = sanitizeTrackingId(id);
+    if (!clean) return;
+    if (!currentDeleted.has(clean)) {
+      currentDeleted.add(clean);
+      deletedChanged = true;
+    }
+    if (currentDirty.delete(clean)) {
+      dirtyChanged = true;
+    }
+  });
+  if (deletedChanged) {
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DELETED_CASES, memoryDeletedCaseIds, currentDeleted);
+  }
+  if (dirtyChanged) {
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_CASES, memoryDirtyCaseIds, currentDirty);
+  }
+  if (deletedChanged || dirtyChanged) {
+    notifyPendingSubscribers();
+  }
+}
+
+export function clearPendingDeletedCaseIds(caseIds?: string[]): void {
+  if (!caseIds) {
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DELETED_CASES, memoryDeletedCaseIds, new Set());
+    notifyPendingSubscribers();
+    return;
+  }
+  if (caseIds.length === 0) return;
+  const current = loadPendingDeletedCaseIds();
+  let changed = false;
+  caseIds.forEach((id) => {
+    const clean = sanitizeTrackingId(id);
+    if (clean && current.delete(clean)) {
+      changed = true;
+    }
+  });
+  if (changed) {
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DELETED_CASES, memoryDeletedCaseIds, current);
+    notifyPendingSubscribers();
+  }
+}
+
+export function markPendingDirtyBudgetIds(budgetIds: string[]): void {
+  if (!budgetIds || budgetIds.length === 0) return;
+  const currentDirty = loadPendingDirtyBudgetIds();
+  const currentDeleted = loadPendingDeletedBudgetIds();
+  let changed = false;
+  let deletedChanged = false;
+  budgetIds.forEach((id) => {
+    const clean = sanitizeTrackingId(id);
+    if (!clean) return;
+    if (!currentDirty.has(clean)) {
+      currentDirty.add(clean);
+      changed = true;
+    }
+    if (currentDeleted.delete(clean)) {
+      deletedChanged = true;
+    }
+  });
+  if (changed) {
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_BUDGETS, memoryDirtyBudgetIds, currentDirty);
+  }
+  if (deletedChanged) {
+    persistIdSetToStore(
+      STORAGE_KEYS.PENDING_DELETED_BUDGETS,
+      memoryDeletedBudgetIds,
+      currentDeleted
+    );
+  }
+  if (changed || deletedChanged) {
+    notifyPendingSubscribers();
+  }
+}
+
+export function clearPendingDirtyBudgetIds(budgetIds?: string[]): void {
+  if (!budgetIds) {
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_BUDGETS, memoryDirtyBudgetIds, new Set());
+    notifyPendingSubscribers();
+    return;
+  }
+  if (budgetIds.length === 0) return;
+  const current = loadPendingDirtyBudgetIds();
+  let changed = false;
+  budgetIds.forEach((id) => {
+    const clean = sanitizeTrackingId(id);
+    if (clean && current.delete(clean)) {
+      changed = true;
+    }
+  });
+  if (changed) {
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_BUDGETS, memoryDirtyBudgetIds, current);
+    notifyPendingSubscribers();
+  }
+}
+
+export function markPendingDeletedBudgetIds(budgetIds: string[]): void {
+  if (!budgetIds || budgetIds.length === 0) return;
+  const currentDeleted = loadPendingDeletedBudgetIds();
+  const currentDirty = loadPendingDirtyBudgetIds();
+  let deletedChanged = false;
+  let dirtyChanged = false;
+  budgetIds.forEach((id) => {
+    const clean = sanitizeTrackingId(id);
+    if (!clean) return;
+    if (!currentDeleted.has(clean)) {
+      currentDeleted.add(clean);
+      deletedChanged = true;
+    }
+    if (currentDirty.delete(clean)) {
+      dirtyChanged = true;
+    }
+  });
+  if (deletedChanged) {
+    persistIdSetToStore(
+      STORAGE_KEYS.PENDING_DELETED_BUDGETS,
+      memoryDeletedBudgetIds,
+      currentDeleted
+    );
+  }
+  if (dirtyChanged) {
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_BUDGETS, memoryDirtyBudgetIds, currentDirty);
+  }
+  if (deletedChanged || dirtyChanged) {
+    notifyPendingSubscribers();
+  }
+}
+
+export function clearPendingDeletedBudgetIds(budgetIds?: string[]): void {
+  if (!budgetIds) {
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DELETED_BUDGETS, memoryDeletedBudgetIds, new Set());
+    notifyPendingSubscribers();
+    return;
+  }
+  if (budgetIds.length === 0) return;
+  const current = loadPendingDeletedBudgetIds();
+  let changed = false;
+  budgetIds.forEach((id) => {
+    const clean = sanitizeTrackingId(id);
+    if (clean && current.delete(clean)) {
+      changed = true;
+    }
+  });
+  if (changed) {
+    persistIdSetToStore(STORAGE_KEYS.PENDING_DELETED_BUDGETS, memoryDeletedBudgetIds, current);
+    notifyPendingSubscribers();
+  }
+}
+
+export function clearAllPendingCloudChanges(): void {
+  persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_CASES, memoryDirtyCaseIds, new Set());
+  persistIdSetToStore(STORAGE_KEYS.PENDING_DELETED_CASES, memoryDeletedCaseIds, new Set());
+  persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_BUDGETS, memoryDirtyBudgetIds, new Set());
+  persistIdSetToStore(STORAGE_KEYS.PENDING_DELETED_BUDGETS, memoryDeletedBudgetIds, new Set());
+  notifyPendingSubscribers();
+}
+
+export function loadCloudSyncMode(): CloudSyncMode {
+  if (memoryCloudSyncMode) return memoryCloudSyncMode;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const migratedV2 = localStorage.getItem(STORAGE_KEYS.CLOUD_SYNC_MODE_V2_MIGRATED);
+      const raw = localStorage.getItem(STORAGE_KEYS.CLOUD_SYNC_MODE);
+      if (!migratedV2) {
+        localStorage.setItem(STORAGE_KEYS.CLOUD_SYNC_MODE_V2_MIGRATED, 'done');
+        localStorage.setItem(STORAGE_KEYS.CLOUD_SYNC_MODE, 'auto_bidirectional');
+        memoryCloudSyncMode = 'auto_bidirectional';
+        return 'auto_bidirectional';
+      }
+      if (raw === 'auto_bidirectional' || raw === 'manual_commit') {
+        memoryCloudSyncMode = raw;
+        return raw;
+      }
+    }
+  } catch {
+    // ignore storage read errors
+  }
+  memoryCloudSyncMode = 'auto_bidirectional';
+  return 'auto_bidirectional';
+}
+
+export function saveCloudSyncMode(mode: CloudSyncMode): void {
+  memoryCloudSyncMode = mode;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(STORAGE_KEYS.CLOUD_SYNC_MODE, mode);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+  cloudSyncModeListeners.forEach((listener) => {
+    try {
+      listener(mode);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+export function subscribeCloudSyncMode(listener: (mode: CloudSyncMode) => void): () => void {
+  cloudSyncModeListeners.add(listener);
+  listener(loadCloudSyncMode());
+  return () => {
+    cloudSyncModeListeners.delete(listener);
+  };
 }
 
 export function markLocalDefaultsSeeded(): void {
@@ -214,9 +506,7 @@ export class LocalStorageRepository implements IDataRepository {
 
   loadSnapshotSync(): RepositorySnapshot {
     let cases: ProcurementCase[] = [];
-    let hasSavedCases = false;
     let budgets: BudgetItem[] = [];
-    let hasSavedBudgets = false;
     let caseHistory: CaseHistoryEntry[] = [];
     let sheetUrl = '';
     let lastDriveSyncAt = '';
@@ -226,15 +516,11 @@ export class LocalStorageRepository implements IDataRepository {
       if (savedCases !== null) {
         const parsed = JSON.parse(savedCases);
         if (Array.isArray(parsed)) {
-          hasSavedCases = true;
           cases = parsed.map((c) => migrateCaseToLatestNodes(c));
         }
       }
     } catch (e) {
-      console.warn('讀取本機快取採購案件失敗，改用預設範本:', e);
-    }
-    if (!hasSavedCases) {
-      cases = getInitialProcurementCases();
+      console.warn('讀取本機快取採購案件失敗:', e);
     }
 
     try {
@@ -242,55 +528,18 @@ export class LocalStorageRepository implements IDataRepository {
       if (savedBudgets !== null) {
         const parsed = JSON.parse(savedBudgets);
         if (Array.isArray(parsed)) {
-          hasSavedBudgets = true;
           budgets = parsed;
         }
       }
     } catch (e) {
-      console.warn('讀取本機快取預算項目失敗，改用預設範本:', e);
-    }
-    if (!hasSavedBudgets) {
-      budgets = getInitialBudgetItems();
+      console.warn('讀取本機快取預算項目失敗:', e);
     }
 
-    // 針對既有使用者：若尚未執行過 116 年度消防局 PDF 預算清冊一次性匯入，則自動補入 116 年度資料；之後若使用者自行刪除即不再自動還原
     try {
-      const alreadySeeded116 = localStorage.getItem(STORAGE_KEYS.SEEDED_116) === 'done';
-      if (!alreadySeeded116) {
-        let updated116 = false;
-        if (!budgets.some((b) => b.fiscalYear === 116)) {
-          budgets = [...get116FireTelcomBudgetItems(), ...budgets];
-          localStorage.setItem(STORAGE_KEYS.BUDGETS, JSON.stringify(budgets));
-          updated116 = true;
-        }
-        if (!cases.some((c) => c.fiscalYear === 116)) {
-          cases = [...get116StarterProcurementCases(), ...cases];
-          localStorage.setItem(STORAGE_KEYS.CASES, JSON.stringify(cases));
-          updated116 = true;
-        }
-        if (updated116 || budgets.some((b) => b.fiscalYear === 116)) {
-          localStorage.setItem(STORAGE_KEYS.SEEDED_116, 'done');
-        }
+      if (localStorage.getItem(STORAGE_KEYS.SEEDED_116) !== 'done') {
+        localStorage.setItem(STORAGE_KEYS.SEEDED_116, 'done');
       }
-
-      // 一次性重設舊版 116-08-01 節點 1-1 硬編碼的「已完成」狀態，改以 Google Drive 檔案檢核為準
-      const alreadyResetNode11 = localStorage.getItem(STORAGE_KEYS.DRIVE_VERIFY_RESET_116) === 'done';
-      if (!alreadyResetNode11) {
-        let changed = false;
-        cases = cases.map((c) => {
-          if (c.id !== 'case-116-08-01') return c;
-          const nextNodes = c.nodes.map((n) => {
-            if (n.code === '1-1' && n.actualDate === '2026-11-18' && !n.driveMatchedFileName) {
-              changed = true;
-              return { ...n, actualDate: undefined };
-            }
-            return n;
-          });
-          return changed ? recalculateCase({ ...c, nodes: nextNodes }) : c;
-        });
-        if (changed) {
-          localStorage.setItem(STORAGE_KEYS.CASES, JSON.stringify(cases));
-        }
+      if (localStorage.getItem(STORAGE_KEYS.DRIVE_VERIFY_RESET_116) !== 'done') {
         localStorage.setItem(STORAGE_KEYS.DRIVE_VERIFY_RESET_116, 'done');
       }
     } catch {

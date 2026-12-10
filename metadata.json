@@ -2,5 +2,7 @@
   "name": "政府採購全生命週期專案管理系統",
   "description": "專為政府採購法 5 大階段 22 個關鍵節點設計的採購、預算與履約核銷專案管理平台，整合團隊雲端資料庫、權限管理及 Google Workspace 自動化。",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

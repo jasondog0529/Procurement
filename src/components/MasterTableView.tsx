@@ -23,6 +23,7 @@ import {
   GitBranch,
   History,
   Receipt,
+  RefreshCw,
   RotateCcw,
   Search,
   Sheet,
@@ -45,6 +46,7 @@ interface MasterTableViewProps {
   onEditCase: (caseItem: ProcurementCase) => void;
   onDeleteCase: (caseId: string) => void;
   onExportGoogleSheet: () => void;
+  onSyncSheetCaseMaster?: () => void;
   onImportCarryoverCase?: () => void;
   onAuditOtherYearCases?: (targetFiscalYear?: number) => void;
   isSheetExporting?: boolean;
@@ -121,6 +123,7 @@ export const MasterTableView: React.FC<MasterTableViewProps> = ({
   onEditCase,
   onDeleteCase,
   onExportGoogleSheet,
+  onSyncSheetCaseMaster,
   onImportCarryoverCase,
   onAuditOtherYearCases,
   isSheetExporting = false,
@@ -191,7 +194,7 @@ export const MasterTableView: React.FC<MasterTableViewProps> = ({
   const availableAssignees = useMemo(() => {
     const set = new Set<string>();
     cases.forEach((c) => {
-      const name = (c.assignedToName || c.createdByName || '').trim();
+      const name = (c.assignedToName || c.assignedToEmail || c.createdByName || '').trim();
       if (name) set.add(name);
     });
     return Array.from(set).sort();
@@ -209,7 +212,7 @@ export const MasterTableView: React.FC<MasterTableViewProps> = ({
         return false;
       }
       if (categoryFilter !== 'all' && c.category !== categoryFilter) return false;
-      const ownerName = (c.assignedToName || c.createdByName || '').trim();
+      const ownerName = (c.assignedToName || c.assignedToEmail || c.createdByName || '').trim();
       if (assigneeFilter !== 'all' && ownerName !== assigneeFilter) return false;
       if (kw) {
         const linkedBudget = budgets.find((b) => b.id === c.budgetItemId);
@@ -874,6 +877,19 @@ export const MasterTableView: React.FC<MasterTableViewProps> = ({
               </a>
             )}
 
+            {canExportWorkspace && onSyncSheetCaseMaster && (
+              <button
+                type="button"
+                onClick={onSyncSheetCaseMaster}
+                disabled={isSheetExporting}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 rounded-xl font-bold transition-colors disabled:opacity-50 whitespace-nowrap"
+                title="從「採購管理總目錄 / 00_系統資料庫與歷程 / 📊 消防局電信股_採購預算核銷總控庫」Case_Master 雙向同步並初始化 Firestore Case_Master"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSheetExporting ? 'animate-spin' : ''}`} />
+                <span>同步總控 Sheet ⇄ Firestore</span>
+              </button>
+            )}
+
             {canExportWorkspace && (
               <button
                 type="button"
@@ -1319,7 +1335,7 @@ export const MasterTableView: React.FC<MasterTableViewProps> = ({
                           {c.caseName}
                         </div>
                         <div className="text-[11px] text-slate-500 mt-0.5 truncate max-w-md flex flex-wrap items-center gap-1.5">
-                          <span>承辦：{c.assignedToName || c.createdByName || '未指派'} · 廠商：{c.contractorName || '招標中'}</span>
+                          <span>承辦：{c.assignedToName || c.assignedToEmail || c.createdByName || '未指派'} · 廠商：{c.contractorName || '招標中'}</span>
                           {(c.isCarryover || c.parentCaseNumber) && (
                             <span className="inline-flex items-center gap-0.5 text-indigo-700 font-semibold">
                               · <History className="w-3 h-3" /> {c.sourceFiscalYear ? `轉入自${c.sourceFiscalYear}年` : '跨年度'}
@@ -1479,7 +1495,7 @@ export const MasterTableView: React.FC<MasterTableViewProps> = ({
                         {c.caseName}
                       </h4>
                       <div className="text-[11px] text-slate-500 mt-0.5 truncate">
-                        {c.currentStageName} · 承辦：{c.assignedToName || c.createdByName || '未指派'}
+                        {c.currentStageName} · 承辦：{c.assignedToName || c.assignedToEmail || c.createdByName || '未指派'}
                         {(c.isCarryover || c.parentCaseNumber) ? ` · 轉入自${c.sourceFiscalYear || ''}年` : ''}
                         {c.followOnExpansion?.enabled ? ' · 含後續擴充' : ''}
                       </div>
