@@ -1,0 +1,154 @@
+# 專案完整演進與除錯紀錄（含提問、問題診斷與修正時間軸）
+
+> **專案名稱**：臺北市政府消防局救災救護指揮中心（電信股）— 政府採購全生命週期專案管理系統  
+> **文件整理時間**：2026-12-14  
+> **雲端資料庫**：Firebase Project `gen-lang-client-0943620063` ／ Firestore 具名資料庫 `ai-studio-1c9ce724-1609-4c03-b109-692140b0ef1d`
+
+本文件完整回顧本專案從初期架構建立到近期穩定化期間的每一次**使用者提問與指令、系統（含我的判斷與實作）出現的問題與盲點、根因分析以及對應修正**，並依實際演進階段與日期時間軸整理如下。
+
+---
+
+## 時間軸總覽（由早到近）
+
+| 階段／時間 | 核心主題 | 關鍵轉折與成果 |
+| :--- | :--- | :--- |
+| **Phase 1 ～ 4**<br>（初期原型至雲端架構建立） | 三合一採購業務引擎、Google Workspace 自動化、RBAC 權限與 Firestore 6 分頁正規化 | 建立 5 階段 22 節點、預算三層彙算、Drive 目錄樹、6 分頁總控 Sheet 及 Firestore 正規化集合架構 |
+| **Phase 5**<br>（雙帳號測試與同步除錯期） | Firestore `Case_Master` 聯動、雙 Google 帳號權限與資料夾同步修復 | 排查管理員/承辦人資料不一致、移除無痕範例案件、分離個人與團隊目錄、修補雙案重複建立 |
+| **2026-12-10** | `pro-gov-case-master-fix.patch` 根因修復 | 發現舊版 `firestore.rules` 展開最多 215 次文件查閱超限，重寫為單次查閱 `memberData()` 並改逐筆提交 |
+| **2026-12-10 20:23** | 診斷補丁 v1（`pro-gov-diag-patch.patch`） | 於 `Case_Master` 寫入前印出成員文件與酬載結構，確認寫入受阻原因 |
+| **2026-12-10 21:43** | 診斷補丁 v2（`pro-gov-diag-patch-v2.patch`） | 展開全部 36 欄位與 18 項必填欄位檢查日誌以定位規則卡關點（後續定版已移除診斷碼） |
+| **2026-12-13 20:22** | 修復 Firebase Auth 彈窗競態崩潰 | 解決 `INTERNAL ASSERTION FAILED: Pending promise was never set`，加入 single-flight 鎖並升級 `firebase` 至 `13.5.0` |
+| **2026-12-14 00:03** | 登入憑證留存優化 ＋ 歲出預算書 PDF 智慧匯入 | Token 改存 `sessionStorage`（重整免重跳 2FA）、清理 `[DIAG]` 診斷碼、新增純前端 `pdfjs-dist` 歲出明細 PDF 解析匯入 |
+
+---
+
+## 詳細演進歷程（提問 × 問題 × 修正）
+
+### 一、初期建置階段：Phase 1 ～ Phase 4（基礎架構奠基）
+
+> 註：此階段為專案早期連續建置紀錄（彙整自 `README.md`，未逐筆保留個別對話時間點）。
+
+1. **Phase 1｜核心三合一業務引擎（單機／PWA 版）**
+   - **建置內容**：實作《政府採購法》5 大階段 × 22 個法定節點看板、三層連動財務彙算（採購動支／發包標餘款／15 日法定撥付期限／實支核銷率）、跨年度預算結轉、D3.js 互動式甘特圖、期限預警雷達及採購法規試算器。
+2. **Phase 2｜Google Workspace 自動化與 6 工作表總控庫**
+   - **建置內容**：串接 Google Drive 建立 `採購管理總目錄 / {年度}年度採購案 / {案號}_{案名} / 01~05`；強制以實體檔案存在與否判定 22 節點完成度；建立含 `Visual_Dashboard`、`Case_Master`、`Case_Timeline`、`Budget_Master`、`Payment_Reimbursement`、`Case_History` 之 6 分頁 Google Sheet 總控庫，並整合 Docs、Calendar、Forms 與 GAS LINE/Telegram 推播產生器。
+3. **Phase 3｜多人協作 RBAC 權限與 Drive 目錄治理**
+   - **演進背景**：多人建檔時曾出現各自建立重複年度資料夾、Drive 還原案件未回填看板、還原案件承辦人全被誤設為管理員等問題。
+   - **修正內容**：建立 4 大角色（`admin`、`handler`、`accountant`、`viewer`）與 8 項權限開關；鎖定 `sharedYearFolderIds` 唯一正本年度資料夾並實作啟動自動整併搬移（系統檔案收進 `00_系統資料庫與歷程`）；還原時保留原建立者與指派承辦人歸屬；加入「變更存儲」與關閉前防呆提醒。
+4. **Phase 4｜Firestore 正規化集合架構（對齊 Google Sheet 6 分頁）**
+   - **建置內容**：將早期平坦的 `cases`／`budgets` 升級為對齊 Sheet 分頁名稱的 `Workspace_Meta`、`Permission_Management`、`Visual_Dashboard`、`Budget_Master`、`Case_Master`、`Case_Timeline`、`Payment_Reimbursement`、`Case_History`、`presence`；引進 `@firebase/eslint-plugin-security-rules` 進行安全規則靜態驗證。
+
+---
+
+### 二、雙帳號實測與雲端同步除錯期（Phase 5 對話實錄）
+
+#### 步驟 1｜Firestore 新增 `Case_Master` 並與 Google Drive 總控 Sheet 聯動
+- **您的提問**：要求於 Firebase Firestore `tfd_telecom_main` 啟動集合新增 `Case_Master`，並與 Google Drive「採購管理總目錄 → `00_系統資料庫與歷程` → `📊 消防局電信股_採購預算核銷總控庫`」的 `Case_Master` 分頁同步聯動。
+- **系統問題**：早期資料存在 Google Sheet 與 Firestore 各自寫入、未嚴格雙向對齊的問題。
+- **我的修正**：打通 Firestore `Case_Master` 與總控 Sheet `Case_Master` 分頁之雙向同步與結構對應。
+
+#### 步驟 2｜盤點專案資料存取流程圖
+- **您的提問**：要求先提供完整的「專案資料存取流程圖」，釐清本機、Firestore 與 Google Drive/Sheets 之間的流向。
+- **輸出成果**：整理並交付三層資料流與讀取／寫入順序對照，作為後續排查權限與時序問題的基準。
+
+#### 步驟 3｜雙 Google 帳號（管理人 Black J × 無痕承辦人可可）資料不一致與存取異常
+- **您的提問與回報**：
+  - 同時開啟兩個帳號實測（管理人 Black J、無痕視窗承辦人可可），發現管理人畫面的 `116年度採購案` 實際有 3 件卻只顯示 2 件；
+  - 承辦人剛登入無法讀取管理人的最新案件，變更後也無法穩定存檔同步回團隊與個人 Google Drive。
+  - 後續並追問確認前一輪指令是否已完成落實。
+- **當時系統與我的問題（根因診斷）**：
+  1. **同步模式預設腦裂**：舊版曾預設 `manual_commit`，導致變更停留在 Google Sheet 未寫入 Firestore，造成管理人看得到但承辦人登入看到空白。
+  2. **空白雲端庫判定失誤**：`Workspace_Meta/workspace` 存在但 `Case_Master` 尚為 `0` 件時，錯誤觸發衝突覆寫彈窗把本機洗空。
+  3. **代傳歸屬覆寫**：管理員從 Drive/Sheet 還原他人案件上傳時，誤把 `createdByEmail` / `assignedToEmail` 覆寫成管理員，導致承辦人無權存取。
+- **修正內容**：預設改回 `auto_bidirectional`（並遷移舊快取）、雲端空主檔放行上傳、未初始化完成時替非管理員掛載等待監聽器自動水合、嚴格保留原承辦與建案歸屬，並於追問後逐項確認補齊。
+
+#### 步驟 4｜個人 Drive 與團隊共用資料夾混淆 ＋ 無痕登入誤載範例案件
+- **您的提問與截圖回報**：
+  - 指出承辦人資料夾內明明有案件，登入同步後卻完全沒有資料；
+  - 建議以「個人備份用 `2026年度採購案`、共同資料夾用 `116年度採購案`」區分；
+  - 要求無痕首次登入 Google 時**不要再帶入範例案件**，並全面檢視遺漏處。
+- **我的問題與漏網之魚**：
+  1. 新帳號或無痕模式啟動時，預設初始化邏輯會自動塞入範例案件，混亂真實團隊資料。
+  2. 個人備份目錄與團隊共用總目錄的資料夾名稱／查找邏輯未徹底切分，造成承辦人端掃描錯置。
+- **修正內容**：移除自動帶入範例案件的邏輯；明確區隔團隊共用總目錄（民國年度 `116年度採購案`）與個人備份總目錄（西元年度 `2026年度採購案`）之目錄建立與同步判定，並清查關聯呼叫路徑。
+
+#### 步驟 5｜`Missing or insufficient permissions` 提示與 `final-test` 重複建立雙案
+- **您的提問與截圖回報**：
+  1. Replublish 後兩端 Drive 存取成功，但畫面跳出黃色警告：`團隊雲端同步發生異常... Missing or insufficient permissions（路徑：workspaces/tfd_telecom_main/Case_Master/case-116-test-...）`；
+  2. 建立 `final-test` 案件後，看板出現兩個案號相近但不完全相同的採購案（`116-08-01` 與 `0116-08-01`）。
+- **我的問題**：
+  1. **去重與案號正規化漏洞**：案號前導零正規化不一致及建立與同步時序重疊，導致同一案件被視為兩筆不同 ID 建檔。
+  2. **當時尚未發現規則讀寫上限的深層根因**：當時僅懷疑是權限欄位白名單或子集合時序問題，做了前端防禦與錯誤隔離，尚未計算出 `firestore.rules` 內部函式展開次數超限的真正原因。
+- **修正內容**：統一案號比對與重複案件檢查機制避免產生雙案；調整子集合時序與寫入隔離。
+
+#### 步驟 6｜承辦人新增 `test2` 後，個人 Drive 子目錄錯落至根目錄
+- **您的提問與截圖回報**：承辦人新增 `test2` 採購案時，子目錄未放進 `📁 個人採購備份總目錄 → 📁 2026年度採購案`，而是直接散落在 Google Drive 根目錄。
+- **我的問題**：個人備份建立子資料夾時，若父資料夾 ID 尚未解析完成或快取未命中，程式錯誤退回預設根目錄（`root`）建夾。
+- **修正內容**：強制先確保建立／鎖定 `📁 個人採購備份總目錄` 與底下 `📁 2026年度採購案` 資料夾 ID 後，才建立案件子目錄，不再落入根目錄。
+
+#### 步驟 7｜偶發權限錯誤回報與「首次登入讀取權威來源／共用優先寫入」架構檢討
+- **您的提問**：回報大都正常但仍偶發 `變更存儲寫入雲端失敗：Missing or insufficient permissions` 及 `Firestore 同步錯誤（write）：Missing or insufficient permissions`，並詢問剛登入時應讀取哪個檔案、以及如何避免「承辦人變更後個人資料夾有更新但共用資料夾沒有」。
+- **問題排查與架構建議**：
+  - 調整寫入順序為「**先驗證並寫入共用資源／Firestore 權威來源，再同步寫入個人 Drive 備份**」，避免個人成功但團隊失敗的半調子狀態；
+  - 明確建議剛登入系統應以 Firestore `Workspace_Meta` + `Case_Master` 為唯一權威狀態，再搭配共用 Sheet 與 Drive 總目錄 ID 查核。
+
+---
+
+### 三、2026-12-10 ～ 2026-12-11｜根因徹底定位與 Patch 套用期
+
+#### 2026-12-10｜套用 `pro-gov-case-master-fix.patch`（6 個檔案核心修復）
+- **您的指令**：上傳 `pro-gov-case-master-fix.pdf`，指示「套用這個 patch 的全部修改，不要改其他東西」，套完按 Publish。
+- **徹底揭曉的真正根因（過去多次「權限不足」卻找不出原因的主因）**：
+  - 舊版 `firestore.rules` 在 `Case_Master` 的 `create`／`update` 同一個運算式內，重複呼叫 `hasTeamPerm()`／`isWorkspaceAdmin()`／`isActiveHandler()` 多次，每次都重複執行 `get()`／`exists()` 查閱同一份 `Permission_Management` 文件。
+  - **展開後單筆案件新建最多達 66 次、更新最多達 215 次文件查閱**（`Case_Timeline` 68 次、`Payment_Reimbursement` 88 次），遠超 Firestore **單操作最多 10 次、單批最多 20 次**的安全規則讀取上限，因此遭到全面封鎖並統統回報籠統的 `Missing or insufficient permissions`！
+  - 此外，啟動時對無開放規則的 `test/connection` 發起讀取，導致每次開站都先噴一次權限錯誤噪音；而序列化欄位檢查只用 `console.warn` 且照樣送寫，也導致無法定位究竟哪個欄位不符規則。
+- **修正內容（完整套用 6 檔案）**：
+  1. `firestore.rules`：新增 `memberData()` 與 `parentCaseDataAfter()`，每個 `allow` 只查一次成員與母案文件，其餘全部改在記憶體內比對（降至每次 4～6 次查閱），完整保留原本 RBAC 權限語意。
+  2. `src/services/firestoreSync.ts`：寫入 `tiers` 改為案件與子集合逐筆提交（`chunkSize: 1`），並於 `Case_Master` schema 檢查失敗時直接 `throw Error` 指出具體違規欄位。
+  3. `src/services/firebaseAuth.ts`：移除啟動時對 `test/connection` 的無效讀取。
+  4. `src/services/firestoreSerializers.ts`：將 schema 檢查改為 `console.error`。
+  5. 新增 `firebase.json` 與 `FIRESTORE_RULES_DEPLOY.md`（說明具名資料庫 `ai-studio-1c9ce724-1609-4c03-b109-692140b0ef1d` 之規則發布方式）。
+- **套用過程中的小失誤與即時修正**：我在套用 `firestore.rules` 時一度在 `caseUpdateAllowed` 的 `canCreateCase` 分支誤殘留一處 `existing().assignedToEmail`，立即於提交 ESLint 與部署前修正為 `old.assignedToEmail`，確認總行數 `1464` 行並通過 `npx eslint firestore.rules` 與 `DeployRules` RPC。
+
+#### 2026-12-10 20:23｜套用診斷補丁 v1（`pro-gov-diag-patch.patch`）
+- **您的指令**：上傳 `pro-gov-diag-patch.pdf`，要求只修改 `src/services/firestoreSync.ts`（+69 行），於 `Case_Master` 寫入前印出 `[DIAG member doc]` 與 `[DIAG Case_Master create]`，確認建置通過後按 Publish。
+- **背景問題**：測試證明預算已寫得進 Firestore，但案件仍被擋，需觀察線上實際送出的 payload 內容。
+- **執行結果**：精確新增 69 行診斷日誌並通過建置與 TypeScript 檢查。
+
+#### 2026-12-10 21:43｜套用診斷補丁 v2（`pro-gov-diag-patch-v2.patch`）
+- **您的指令**：上傳 `pro-gov-diag-patch-v2.pdf`，在 v1 之上替換診斷內容，不更動其他邏輯。
+- **背景問題**：v1 證實成員文件、時間戳記與建立者皆正常，但寫入仍受阻，需進一步印出 18 個必填欄位缺漏清單、型別與字串長度。
+- **執行結果**：順利替換為 v2 診斷碼並通過建置與 TypeScript 檢查。（註：該段 `[DIAG]` 除錯碼已於 2026-12-14 定版時完整移除。）
+
+---
+
+### 四、2026-12-13 ～ 2026-12-14｜登入穩定化與新功能擴充
+
+#### 2026-12-13 20:22｜修復 Firebase Auth 彈窗競態崩潰（`Fix the errors in the app`）
+- **您的提問／觸發**：透過錯誤修復觸發回報以下執行期錯誤：
+  - `@firebase/auth: Auth (13.3.0): INTERNAL ASSERTION FAILED: Pending promise was never set`（`PopupOperation.onAuthEvent` → `PopupOperation.reject`）
+  - `[vite] Error: WebSocket closed without opened.`
+- **問題根因**：
+  1. `firebaseAuth.ts` 的 `googleSignIn` 與 `App.tsx` 的 `executeGoogleSignIn` 缺乏同步單一飛行鎖（single-flight），快速連點或多個 `requireToken()` 併發呼叫時會觸發第二次 `signInWithPopup`，使 Firebase SDK 的 `PopupOperation.cancel()` 清空 `pendingPromise`，與進行中的 `onAuthEvent` 相撞崩潰。
+  2. `Promise.race` 因取消或逾時提前結束時，底層 `popupPromise` 未接住 rejection 導致未捕獲錯誤；且 45 秒逾時偏短。
+  3. Vite WebSocket 錯誤則是因 AI Studio 預覽環境停用 HMR 所致（屬環境預期行為）。
+- **我的修正與過程中遇到的小錯誤**：
+  - 於 `firebaseAuth.ts` 與 `App.tsx` 加入單一飛行鎖（`activeSignInPromise`／`activeExecuteSignInRef`）、接住底層 `popupPromise.catch(() => undefined)`、預先執行 `auth.authStateReady()`、友善對應 `INTERNAL ASSERTION FAILED` 錯誤訊息，並將 `firebase` 升級至 `13.5.0`。
+  - **修正過程中的小問題**：第一版 `firebaseAuth.ts` 寫法觸發 TypeScript `TS2454`（`runPromise` 在指派前於 `finally` 被參照），立即改為先宣告 `let runPromise` 後通過 `tsc --noEmit` 與編譯並重啟開發伺服器。
+
+#### 2026-12-14｜登入憑證快取優化、清理診斷碼 ＋ 歲出預算書 PDF 智慧匯入（最新快照更新）
+- **登入體驗優化（`src/services/firebaseAuth.ts`）**：
+  - 原本 Access Token 僅存記憶體，重新整理網頁即遺失憑證被迫重新跳 Google 登入與手機兩步驟確認；改為「記憶體 ＋ `sessionStorage`」分頁級快取（效期內重整免重跳，關閉分頁自動清除），並將單一飛行鎖簡化封裝為 `inFlightSignIn` + `doGoogleSignIn`。
+- **除錯收尾（`src/services/firestoreSync.ts`）**：
+  - 正式移除診斷補丁 v1/v2 留下的 `[DIAG]` 暫時性日誌，保持同步管線整潔。
+- **新功能上線（`src/services/budgetPdfImport.ts`、`src/components/BudgetImportModal.tsx`、`package.json`）**：
+  - 安裝 `pdfjs-dist@^6.5.438`，實作純前端 PDF 解析器（免外部 API），可直接上傳解析臺北市政府消防局「歲出計畫說明提要與各項費用明細表」PDF，依文字座標還原分支計畫、一／二級用途別、數量單價與預算數，並以二級小計驗證明細加總及提示跨頁截斷警告。
+
+---
+
+## 回顧與反思：過程中我（AI 引擎）曾出現的問題與學到的教訓
+
+1. **規則讀取展開次數未於早期精算**：早期只專注於補齊白名單欄位與子集合 `existsAfter` 語法，未察覺在單一表達式內多次呼叫 `hasTeamPerm()` 會指數級展開 `get()` 次數（66 ～ 215 次），導致持續出現表面相同、實則無法穿透的 `Missing or insufficient permissions`。
+2. **早期錯誤訊息過度沉默**：序列化與 schema 檢查僅使用 `console.warn` 仍送出寫入，讓前端只收到 Firestore 籠統的權限拒絕；直到改為直接拋出具體不符欄位，除錯效率才大幅提升。
+3. **非同步狀態與外部 SDK 競態**：依賴 React 非同步 state（`isLoggingIn`）擋重複登入存在時間窗空隙，必須搭配模組層級／`useRef` 同步單一飛行鎖，並為 `Promise.race` 落敗方加上 `.catch()` 接住異常。
+4. **雙向同步的單一真實來源（SSOT）紀律**：混用 Drive、Sheet 與 Firestore 時，若無明確寫入順序與「保留原建案人／承辦人歸屬」原則，極易發生個人端與團隊端腦裂或權限錯置。
