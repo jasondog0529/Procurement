@@ -201,38 +201,18 @@ function extractRocYearFromFolderName(folderName: string): string | null {
 }
 
 /**
- * 查詢「與我共用 (sharedWithMe)」中由管理員共享的「📁 {年度}年度採購案」資料夾（例如「📁 116年度採購案」）。
- * 即便管理員僅共用年度子資料夾、未直接對外共用上層「📁 採購管理總目錄」，承辦人員依然可讀取並協作寫入。
+ * D6 瘦身（2026-12-14）：非管理員共用資料夾探索的共用小工具。
+ * findSharedTeamYearFoldersForNonAdmin 與 findSharedTeamRootForNonAdmin 原本各自
+ * 複製同一套 sharedWithMe 搜尋、候選過濾、排序與欄位對應，抽至此處共用；
+ * resolveProcurementRootFolder（解析編排）與 setupSharedTeamDriveRoot（管理員設定）
+ * 職責不同，維持獨立。
  */
-export async function findSharedTeamYearFoldersForNonAdmin(
-  accessToken: string,
-  preferredOwnerEmail?: string
-): Promise<SharedTeamYearFolderInfo[]> {
-  if (!accessToken) return [];
-  const q = `mimeType = 'application/vnd.google-apps.folder' and name contains '年度採購案' and sharedWithMe = true and trashed = false`;
-  const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=createdTime asc&pageSize=30&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,webViewLink,parents,createdTime,owners(me,emailAddress),capabilities(canAddChildren))`,
-    { headers: { Authorization: `Bearer ${accessToken}` } }
-  );
-  if (!res.ok) {
-    if (res.status === 401) {
-      const err = await res.json().catch(() => ({}));
-      throw buildDriveApiError(
-        res.status,
-        '搜尋團隊共用年度採購資料夾失敗',
-        err.error?.message || res.statusText
-      );
-    }
-    return [];
-  }
-  const data = await res.json();
-  const preferredEmail = normalizeEmail(preferredOwnerEmail || BOOTSTRAP_ADMIN_EMAIL);
-  const candidates: any[] = (data.files || []).filter(
-    (f: any) =>
-      (!Array.isArray(f.owners) || !f.owners.some((o: any) => o.me === true)) &&
-      extractRocYearFromFolderName(f.name) !== null
-  );
+function isSharedWithMeByOthers(file: any): boolean {
+  return !Array.isArray(file.owners) || !file.owners.some((o: any) => o.me === true);
+}
 
+function sortSharedFolderCandidates(candidates: any[], preferredOwnerEmail?: string): void {
+  const preferredEmail = normalizeEmail(preferredOwnerEmail || BOOTSTRAP_ADMIN_EMAIL);
   candidates.sort((a, b) => {
     const aOwnerMatch =
       Array.isArray(a.owners) &&
@@ -246,15 +226,76 @@ export async function findSharedTeamYearFoldersForNonAdmin(
     if (aWritable !== bWritable) return aWritable ? -1 : 1;
     return 0;
   });
+}
+
+function toSharedFolderRef(file: any): {
+  id: string;
+  url: string;
+  canAddChildren: boolean;
+  ownerEmail?: string;
+} {
+  return {
+    id: file.id,
+    url: file.webViewLink || `https://drive.google.com/drive/folders/${file.id}`,
+    canAddChildren: file.capabilities?.canAddChildren !== false,
+    ownerEmail: normalizeEmail(file.owners?.[0]?.emailAddress) || undefined
+  };
+}
+
+/**
+ * 搜尋 sharedWithMe 資料夾。401（授權失效）擲出 Drive API 錯誤；
+ * 其他失敗回傳 null，由呼叫端決定空結果（[] 或 null）。
+ */
+async function searchSharedWithMeFolders(
+  accessToken: string,
+  query: string,
+  fields: string,
+  pageSize: number,
+  errorLabel: string
+): Promise<any[] | null> {
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&orderBy=createdTime asc&pageSize=${pageSize}&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=${fields}`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+  if (!res.ok) {
+    if (res.status === 401) {
+      const err = await res.json().catch(() => ({}));
+      throw buildDriveApiError(res.status, errorLabel, err.error?.message || res.statusText);
+    }
+    return null;
+  }
+  const data = await res.json();
+  return data.files || [];
+}
+
+/**
+ * 查詢「與我共用 (sharedWithMe)」中由管理員共享的「📁 {年度}年度採購案」資料夾（例如「📁 116年度採購案」）。
+ * 即便管理員僅共用年度子資料夾、未直接對外共用上層「📁 採購管理總目錄」，承辦人員依然可讀取並協作寫入。
+ */
+export async function findSharedTeamYearFoldersForNonAdmin(
+  accessToken: string,
+  preferredOwnerEmail?: string
+): Promise<SharedTeamYearFolderInfo[]> {
+  if (!accessToken) return [];
+  const files = await searchSharedWithMeFolders(
+    accessToken,
+    `mimeType = 'application/vnd.google-apps.folder' and name contains '年度採購案' and sharedWithMe = true and trashed = false`,
+    'files(id,name,webViewLink,parents,createdTime,owners(me,emailAddress),capabilities(canAddChildren))',
+    30,
+    '搜尋團隊共用年度採購資料夾失敗'
+  );
+  if (!files) return [];
+  const candidates: any[] = files.filter(
+    (f: any) => isSharedWithMeByOthers(f) && extractRocYearFromFolderName(f.name) !== null
+  );
+
+  sortSharedFolderCandidates(candidates, preferredOwnerEmail);
 
   return candidates.map((f) => ({
-    id: f.id,
+    ...toSharedFolderRef(f),
     name: f.name,
-    url: f.webViewLink || `https://drive.google.com/drive/folders/${f.id}`,
     rocYear: extractRocYearFromFolderName(f.name),
-    parentIds: Array.isArray(f.parents) ? f.parents : [],
-    canAddChildren: f.capabilities?.canAddChildren !== false,
-    ownerEmail: normalizeEmail(f.owners?.[0]?.emailAddress) || undefined
+    parentIds: Array.isArray(f.parents) ? f.parents : []
   }));
 }
 
@@ -268,41 +309,18 @@ export async function findSharedTeamRootForNonAdmin(
   preferredOwnerEmail?: string
 ): Promise<{ id: string; url: string; canAddChildren?: boolean; ownerEmail?: string } | null> {
   if (!accessToken) return null;
-  const q = `mimeType = 'application/vnd.google-apps.folder' and (name = '📁 採購管理總目錄' or name = '採購管理總目錄') and sharedWithMe = true and trashed = false`;
-  const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=createdTime asc&pageSize=20&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,webViewLink,createdTime,owners(me,emailAddress),capabilities(canAddChildren))`,
-    { headers: { Authorization: `Bearer ${accessToken}` } }
+  const files = await searchSharedWithMeFolders(
+    accessToken,
+    `mimeType = 'application/vnd.google-apps.folder' and (name = '📁 採購管理總目錄' or name = '採購管理總目錄') and sharedWithMe = true and trashed = false`,
+    'files(id,name,webViewLink,createdTime,owners(me,emailAddress),capabilities(canAddChildren))',
+    20,
+    '搜尋團隊共用 Google Drive 目錄失敗'
   );
-  if (!res.ok) {
-    if (res.status === 401) {
-      const err = await res.json().catch(() => ({}));
-      throw buildDriveApiError(res.status, '搜尋團隊共用 Google Drive 目錄失敗', err.error?.message || res.statusText);
-    }
-    return null;
-  }
-  const data = await res.json();
-  const candidates: any[] = (data.files || []).filter(
-    (f: any) => !Array.isArray(f.owners) || !f.owners.some((o: any) => o.me === true)
-  );
+  if (!files) return null;
+  const candidates: any[] = files.filter((f: any) => isSharedWithMeByOthers(f));
   if (candidates.length > 0) {
-    const preferredEmail = normalizeEmail(preferredOwnerEmail || BOOTSTRAP_ADMIN_EMAIL);
-    candidates.sort((a, b) => {
-      const aOwnerMatch = Array.isArray(a.owners) && a.owners.some((o: any) => normalizeEmail(o.emailAddress) === preferredEmail);
-      const bOwnerMatch = Array.isArray(b.owners) && b.owners.some((o: any) => normalizeEmail(o.emailAddress) === preferredEmail);
-      if (aOwnerMatch !== bOwnerMatch) return aOwnerMatch ? -1 : 1;
-      const aWritable = a.capabilities?.canAddChildren !== false;
-      const bWritable = b.capabilities?.canAddChildren !== false;
-      if (aWritable !== bWritable) return aWritable ? -1 : 1;
-      return 0;
-    });
-
-    const chosen = candidates[0];
-    return {
-      id: chosen.id,
-      url: chosen.webViewLink || `https://drive.google.com/drive/folders/${chosen.id}`,
-      canAddChildren: chosen.capabilities?.canAddChildren !== false,
-      ownerEmail: normalizeEmail(chosen.owners?.[0]?.emailAddress) || undefined
-    };
+    sortSharedFolderCandidates(candidates, preferredOwnerEmail);
+    return toSharedFolderRef(candidates[0]);
   }
 
   // 若未直接共享總目錄，嘗試從已共享的年度資料夾向上反查可讀的「採購管理總目錄」父層
@@ -326,12 +344,7 @@ export async function findSharedTeamRootForNonAdmin(
         Array.isArray(pData.owners) && pData.owners.some((o: any) => o.me === true);
       if (isOwnedByMe) continue;
       if (String(pData.name || '').includes('採購管理總目錄')) {
-        return {
-          id: pData.id,
-          url: pData.webViewLink || `https://drive.google.com/drive/folders/${pData.id}`,
-          canAddChildren: pData.capabilities?.canAddChildren !== false,
-          ownerEmail: normalizeEmail(pData.owners?.[0]?.emailAddress) || undefined
-        };
+        return toSharedFolderRef(pData);
       }
     }
   }
@@ -2679,6 +2692,37 @@ export async function verifyCaseNodesWithDrive(
     missingCount,
     nodeResults
   };
+}
+
+/**
+ * 便宜的變更檢查（2026-12-14，Ko 原則：不耗 Drive API 為主，有變更再更新）：
+ * 已知案件資料夾 ID 時，只花 1 次 files.list 列出案件資料夾直屬子項
+ * （01~05 階段子資料夾＋根目錄檔案）的修改時間，組成指紋。
+ * 子資料夾內新增檔案會更新該子資料夾的 modifiedTime，故指紋可偵測
+ * 「有新檔案進來」；單純改名／改內容不影響節點完成判定，不在此偵測範圍，
+ * 需要時仍可用手動檢核強制重掃。
+ * 回傳 null 表示無法便宜檢查（尚無資料夾 ID 或讀取失敗），呼叫端應視為「有變更」。
+ */
+export async function getCaseDriveChangeFingerprint(
+  caseFolderId: string | undefined,
+  accessToken: string
+): Promise<string | null> {
+  if (!caseFolderId || !accessToken) return null;
+  const q = `'${caseFolderId}' in parents and trashed = false`;
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,modifiedTime)`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+  if (!res.ok) return null;
+  const data = await res.json().catch(() => null);
+  const files: any[] = data?.files || [];
+  let maxModified = '';
+  for (const f of files) {
+    if (typeof f.modifiedTime === 'string' && f.modifiedTime > maxModified) {
+      maxModified = f.modifiedTime;
+    }
+  }
+  return `${maxModified}|${files.length}`;
 }
 
 export interface CloudSyncPayload {

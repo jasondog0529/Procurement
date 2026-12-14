@@ -424,6 +424,26 @@ export function computeStatutoryPaymentDeadline(invoiceReceivedDate?: string): s
 }
 
 /**
+ * 更新分期清單中單一期別明細；發票收訖日變更時同步重算 15 日法定付款期限。
+ * CaseDetailModal 與 useProcurementStore 共用此實作（D3 瘦身，2026-12-14），
+ * 避免兩處逐字複製的 patch 邏輯日後改版不一致。
+ */
+export function patchInstallmentInList(
+  installments: PerformancePaymentInstallment[],
+  installmentId: string,
+  patch: Partial<PerformancePaymentInstallment>
+): PerformancePaymentInstallment[] {
+  return installments.map((inst) => {
+    if (inst.id !== installmentId) return inst;
+    const merged: PerformancePaymentInstallment = { ...inst, ...patch };
+    if (patch.invoiceReceivedDate !== undefined) {
+      merged.statutoryPayDeadline = computeStatutoryPaymentDeadline(patch.invoiceReceivedDate);
+    }
+    return merged;
+  });
+}
+
+/**
  * 116 年度消防局 PDF 階層結構預設常數
  */
 export const PDF_116_DEFAULT_PREFIX = '消防業務-消防工作';

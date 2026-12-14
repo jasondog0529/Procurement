@@ -2,7 +2,7 @@
  * @file src/services/serverMigrationGenerator.ts
  * @description 自架伺服器移植與 iOS / Android 原生封裝範本生成器。
  * 提供：
- * 1. 標準化 Node.js + Express 後端 API 伺服器啟動範本 (對應 RemoteApiRepository 的 5 個 REST 端點)
+ * 1. 標準化 Node.js + Express 後端 API 伺服器啟動範本 (對應 RemoteApiRepository 的 6 個 REST 端點)
  * 2. PostgreSQL / SQLite 相容之資料表結構 (schema.sql)
  * 3. Capacitor 跨平台封裝設定檔 (capacitor.config.ts) 與 iOS / Android 建置指令
  */
@@ -34,7 +34,7 @@ async function readDb() {
     const raw = await fs.readFile(DB_FILE, 'utf-8');
     return JSON.parse(raw);
   } catch {
-    return { cases: [], budgets: [], sheetUrl: '', lastDriveSyncAt: '' };
+    return { cases: [], budgets: [], caseHistory: [], sheetUrl: '', lastDriveSyncAt: '' };
   }
 }
 
@@ -70,7 +70,15 @@ app.put('/api/budgets', async (req, res) => {
   res.json({ ok: true, count: db.budgets.length });
 });
 
-// 5. 儲存試算表與同步中繼資訊
+// 5. 儲存採購異動歷程（前端 saveCaseHistory 對應端點，缺了歷程只會留在本機）
+app.put('/api/history', async (req, res) => {
+  const db = await readDb();
+  db.caseHistory = Array.isArray(req.body?.caseHistory) ? req.body.caseHistory : [];
+  await writeDb(db);
+  res.json({ ok: true, count: db.caseHistory.length });
+});
+
+// 6. 儲存試算表與同步中繼資訊
 app.put('/api/meta', async (req, res) => {
   const db = await readDb();
   if (typeof req.body?.sheetUrl === 'string') db.sheetUrl = req.body.sheetUrl;

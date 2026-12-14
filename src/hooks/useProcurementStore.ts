@@ -20,7 +20,7 @@ import {
   recalculateCase,
   STAGES
 } from '../services/procurementDefaults';
-import { computeStatutoryPaymentDeadline } from '../services/budgetDefaults';
+import { patchInstallmentInList } from '../services/budgetDefaults';
 import {
   IDataRepository,
   markPendingDeletedCaseIds,
@@ -204,14 +204,7 @@ export function useProcurementStore(repository: IDataRepository) {
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== caseId) return c;
-        const nextInsts = (c.installments || []).map((inst) => {
-          if (inst.id !== installmentId) return inst;
-          const merged: PerformancePaymentInstallment = { ...inst, ...patch };
-          if (patch.invoiceReceivedDate !== undefined) {
-            merged.statutoryPayDeadline = computeStatutoryPaymentDeadline(patch.invoiceReceivedDate);
-          }
-          return merged;
-        });
+        const nextInsts = patchInstallmentInList(c.installments || [], installmentId, patch);
         return {
           ...c,
           installments: nextInsts,

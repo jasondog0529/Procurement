@@ -28,8 +28,8 @@ import { normalizeEmail, WorkspaceMember } from '../services/permissions';
 import {
   computeBudgetSummary,
   computeCaseReimbursementStats,
-  computeStatutoryPaymentDeadline,
-  generateInstallmentSchedule
+  generateInstallmentSchedule,
+  patchInstallmentInList
 } from '../services/budgetDefaults';
 import {
   Building2,
@@ -304,14 +304,7 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
 
   // 更新單期付款明細並自動計算採購法第73條之1 15日法定付款期限
   const handlePatchInstallment = (instId: string, patch: Partial<PerformancePaymentInstallment>) => {
-    const nextList = installments.map(inst => {
-      if (inst.id !== instId) return inst;
-      const merged: PerformancePaymentInstallment = { ...inst, ...patch };
-      if (patch.invoiceReceivedDate !== undefined) {
-        merged.statutoryPayDeadline = computeStatutoryPaymentDeadline(patch.invoiceReceivedDate);
-      }
-      return merged;
-    });
+    const nextList = patchInstallmentInList(installments, instId, patch);
 
     billingBaselineRef.current = JSON.stringify({
       frequencyInput,

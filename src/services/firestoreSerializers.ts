@@ -710,7 +710,9 @@ export function serializeTeamCaseChecked(
   const docId = typeof payload.id === 'string' ? payload.id : sanitizeDocId(c.id);
   const schemaErrs = validateSerializedTeamCasePayload(payload, TEAM_WORKSPACE_ID, docId);
   if (schemaErrs.length > 0) {
-    console.warn(`[Firestore ${contextLabel} schema check]`, docId, schemaErrs);
+    // 2026-12-10：改為 error 等級，否則欄位不合規則時只會在 Console 留一條
+    // warn，寫入失敗後 Firestore 又只回籠統的權限不足，完全無法定位。
+    console.error(`[Firestore ${contextLabel} schema check]`, docId, schemaErrs);
   }
   return payload;
 }

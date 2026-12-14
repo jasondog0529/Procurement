@@ -622,9 +622,10 @@ export class LocalStorageRepository implements IDataRepository {
  * 自架後端 REST API 儲存庫實作（搭配本機離線快取鏡像，斷網仍可查閱）
  * 標準端點規範：
  * - GET  /api/health
- * - GET  /api/bootstrap  -> 回傳 { cases, budgets, sheetUrl, lastDriveSyncAt }
+ * - GET  /api/bootstrap  -> 回傳 { cases, budgets, caseHistory, sheetUrl, lastDriveSyncAt }
  * - PUT  /api/cases      -> 傳送 { cases }
  * - PUT  /api/budgets    -> 傳送 { budgets }
+ * - PUT  /api/history    -> 傳送 { caseHistory }
  * - PUT  /api/meta       -> 傳送 { sheetUrl, lastDriveSyncAt }
  */
 export class RemoteApiRepository implements IDataRepository {
