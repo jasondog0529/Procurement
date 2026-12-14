@@ -3249,8 +3249,12 @@ export default function App() {
 
       // 記錄變更指紋：自動模式存檢核前算好的指紋（檢核期間新增的檔案下次開啟仍會被偵測）；
       // 手動模式檢核後補算一次（1 次呼叫），讓之後開啟案件可直接跳過。
+      // 若本次檢核更正了資料夾綁定（例如原誤綁承辦人個人夾、改綁共用夾），
+      // 指紋改以新資料夾計算，避免下次開啟又誤判變更重跑。
+      const folderRebound =
+        Boolean(res.caseFolderId) && res.caseFolderId !== caseItem.driveRootFolderId;
       const fingerprint =
-        options?.fingerprintToStore !== undefined
+        options?.fingerprintToStore !== undefined && !folderRebound
           ? options.fingerprintToStore
           : await getCaseDriveChangeFingerprint(res.caseFolderId, token);
       if (fingerprint) {
