@@ -3287,6 +3287,9 @@ export default function App() {
   const maybeAutoVerifyCaseNodesFromDrive = async (caseItem: ProcurementCase) => {
     if (autoVerifyInFlightRef.current.has(caseItem.id)) return;
     if (!canUserEditCase(workspaceAccessRef.current, caseItem)) return;
+    // 嚴格共用優先：共用總目錄尚未解析成功時不自動檢核，
+    // 避免靜默比中個人備份鏡像夾並改寫案件資料夾綁定。
+    if (!sharedDriveConfigRef.current?.sharedDriveRootFolderId) return;
     const token = getCachedAccessToken() || accessTokenRef.current;
     if (!token) return;
     autoVerifyInFlightRef.current.add(caseItem.id);

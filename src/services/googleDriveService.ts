@@ -2158,7 +2158,36 @@ export function matchesCaseFolderName(
 }
 
 /**
- * 自動尋找指定採購案在 Google Drive「📁 採購管理總目錄」下或全雲端對應的案件資料夾（不主動建立資料夾）。
+ * 驗證案件資料夾是否位於團隊共用總目錄之下（案件夾 → 年度夾 → 總目錄，最多向上兩層）。
+ * 嚴格共用優先（Shared-First）：個人備份鏡像夾名稱與共用案件夾相同，
+ * 不得因名稱比對或舊綁定而被當成團隊正本。
+ */
+async function isCaseFolderUnderSharedRoot(
+  parents: string[] | undefined,
+  sharedRootFolderId: string,
+  accessToken: string
+): Promise<boolean> {
+  if (!Array.isArray(parents) || parents.length === 0) return false;
+  if (parents.includes(sharedRootFolderId)) return true;
+  for (const parentId of parents.slice(0, 2)) {
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(parentId)}?fields=id,parents&supportsAllDrives=true`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    ).catch(() => null);
+    if (!res?.ok) continue;
+    const data = await res.json().catch(() => null);
+    if (Array.isArray(data?.parents) && data.parents.includes(sharedRootFolderId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 自動尋找指定採購案在 Google Drive「📁 採購管理總目錄」下對應的案件資料夾（不主動建立資料夾）。
+ * 嚴格共用優先：已知團隊共用總目錄 ID 時，只在共用目錄內尋找，
+ * 管理員亦不再退回全雲端搜尋（避免比中個人備份鏡像夾並改寫案件綁定）；
+ * 全雲端備援僅在尚未綁定共用目錄時保留。
  */
 export async function findProcurementCaseFolder(
   caseNumber: string,
@@ -2169,21 +2198,29 @@ export async function findProcurementCaseFolder(
   options?: { requireSharedTeamRoot?: boolean }
 ): Promise<{ id: string; name: string; url: string } | null> {
   if (!accessToken) return null;
+  const knownSharedRootId = sharedRootFolderId?.trim() || '';
 
-  // 1. 若案件已紀錄 driveRootFolderId，先確認該資料夾仍存在且未丟進垃圾桶
+  // 1. 若案件已紀錄 driveRootFolderId，先確認該資料夾仍存在且未丟進垃圾桶；
+  //    已知共用總目錄時，另驗證其父層確實在共用目錄之下，否則視為誤綁個人鏡像，
+  //    改至共用目錄內重新尋找（呼叫端會以回傳結果更正綁定）。
   if (existingFolderId) {
     const checkRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(existingFolderId)}?fields=id,name,webViewLink,trashed&supportsAllDrives=true`,
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(existingFolderId)}?fields=id,name,webViewLink,trashed,parents&supportsAllDrives=true`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
     if (checkRes.ok) {
       const f = await checkRes.json();
       if (!f.trashed) {
-        return {
-          id: f.id,
-          name: f.name,
-          url: f.webViewLink || `https://drive.google.com/drive/folders/${f.id}`
-        };
+        if (
+          !knownSharedRootId ||
+          (await isCaseFolderUnderSharedRoot(f.parents, knownSharedRootId, accessToken))
+        ) {
+          return {
+            id: f.id,
+            name: f.name,
+            url: f.webViewLink || `https://drive.google.com/drive/folders/${f.id}`
+          };
+        }
       }
     }
   }
@@ -2199,7 +2236,8 @@ export async function findProcurementCaseFolder(
     }
   }
 
-  if (!options?.requireSharedTeamRoot) {
+  // 已知共用總目錄 ID 時不再以名稱搜尋其他同名目錄（個人硬碟可能有同名備份目錄）
+  if (!options?.requireSharedTeamRoot && !knownSharedRootId) {
     const rootQuery = `mimeType = 'application/vnd.google-apps.folder' and (name = '📁 採購管理總目錄' or name = '採購管理總目錄') and trashed = false`;
     const rootRes = await fetch(
       `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(rootQuery)}&pageSize=20&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,parents)`,
@@ -2279,7 +2317,13 @@ export async function findProcurementCaseFolder(
     return null;
   }
 
-  // 3. 全雲端硬碟備援搜尋（僅管理員模式使用，處理手動建立於其他路徑之案件資料夾）
+  // 已知共用總目錄但目錄內找不到案件夾：嚴格共用優先，直接回報找不到，
+  // 絕不退回全雲端搜尋比中個人備份鏡像夾。
+  if (knownSharedRootId) {
+    return null;
+  }
+
+  // 3. 全雲端硬碟備援搜尋（僅尚未綁定共用目錄之管理員模式，處理手動建立於其他路徑之案件資料夾）
   const candidateQueries: string[] = [];
   if (caseNumber.trim()) {
     const escapedNo = caseNumber.trim().replace(/'/g, "\\'");
