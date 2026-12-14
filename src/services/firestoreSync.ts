@@ -1850,9 +1850,12 @@ export async function startFirestoreWorkspaceSync(
     const seenBudgetCodes = new Set(
       params.baseBudgets.map((b) => `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`)
     );
+    // 待刪除清單內的預算不得由 legacy 合併帶回（刪除尚未同步到 legacy 集合時）
+    const pendingDeletedBudgetIdSet = loadPendingDeletedBudgetIds();
     const missingBudgets: BudgetItem[] = [];
     for (const b of [...params.legacyBudgets, ...(params.personalBudgets || [])]) {
       const docId = sanitizeDocId(b.id);
+      if (pendingDeletedBudgetIdSet.has(docId)) continue;
       const codeKey = `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`;
       if (seenBudgetIds.has(docId) || (b.budgetCode && seenBudgetCodes.has(codeKey))) continue;
       seenBudgetIds.add(docId);
@@ -1862,9 +1865,11 @@ export async function startFirestoreWorkspaceSync(
 
     const seenCaseIds = new Set(params.baseCases.map((c) => sanitizeDocId(c.id)));
     const seenCaseNums = new Set(params.baseCases.map((c) => normNum(c.caseNumber)).filter(Boolean));
+    const pendingDeletedCaseIdSet = loadPendingDeletedCaseIds();
     const missingCases: ProcurementCase[] = [];
     for (const c of [...params.legacyCases, ...(params.personalCases || [])]) {
       const docId = sanitizeDocId(c.id);
+      if (pendingDeletedCaseIdSet.has(docId)) continue;
       const numKey = normNum(c.caseNumber);
       if (seenCaseIds.has(docId) || (numKey && seenCaseNums.has(numKey))) continue;
       if (numKey && deletedCaseNumbers.has(numKey)) continue;
@@ -4906,6 +4911,8 @@ export async function startFirestoreWorkspaceSync(
           opType: OperationType.DELETE,
           apply: (batch) => {
             batch.delete(doc(casesCol, oldId));
+            // 一併刪除 legacy 集合舊文件，避免變更存儲後 legacy 合併把已刪資料帶回來
+            batch.delete(doc(legacyCasesCol, oldId));
           },
           onSuccess: () => {
             cloudCaseFingerprints.delete(oldId);
@@ -4921,11 +4928,34 @@ export async function startFirestoreWorkspaceSync(
       }
 
       if (casesSnapshotReceived && explicitDeleteCaseIds && explicitDeleteCaseIds.size > 0) {
+        // Case_Master 查無此 ID 時仍須刪除 legacy 集合舊文件，否則變更存儲後
+        // legacy 合併會把已刪案件帶回來；刪除成功後由 succeededOps 清除待刪除紀錄。
         const orphanDeleteIds = Array.from(explicitDeleteCaseIds).filter(
           (id) => !localCaseIds.has(id) && !cloudCaseFingerprints.has(id)
         );
-        if (orphanDeleteIds.length > 0) {
-          clearPendingDeletedCaseIds(orphanDeleteIds);
+        if (perms.canDeleteCase) {
+          orphanDeleteIds.forEach((oldId) => {
+            ops.push({
+              kind: 'delete_case',
+              id: oldId,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${oldId}`,
+              opType: OperationType.DELETE,
+              apply: (batch) => {
+                batch.delete(doc(casesCol, oldId));
+                batch.delete(doc(legacyCasesCol, oldId));
+              },
+              onSuccess: () => {
+                cloudCaseFingerprints.delete(oldId);
+                cloudMasterCaseMap.delete(oldId);
+                cloudTimelineByCaseMap.delete(oldId);
+                cloudTimelineDocIdsByCase.delete(oldId);
+                cloudPaymentsByCaseMap.delete(oldId);
+                cloudPaymentDocIdsByCase.delete(oldId);
+                caseCreatorMap.delete(oldId);
+                caseCloudMetaMap.delete(oldId);
+              }
+            });
+          });
         }
       }
 
@@ -5049,6 +5079,8 @@ export async function startFirestoreWorkspaceSync(
           opType: OperationType.DELETE,
           apply: (batch) => {
             batch.delete(doc(budgetsCol, oldId));
+            // 一併刪除 legacy 集合舊文件，避免變更存儲後 legacy 合併把已刪預算帶回來
+            batch.delete(doc(legacyBudgetsCol, oldId));
           },
           onSuccess: () => {
             cloudBudgetFingerprints.delete(oldId);
@@ -5060,11 +5092,31 @@ export async function startFirestoreWorkspaceSync(
       }
 
       if (budgetsSnapshotReceived && explicitDeleteBudgetIds && explicitDeleteBudgetIds.size > 0) {
+        // Budget_Master 查無此 ID 時仍須刪除 legacy 集合舊文件，否則變更存儲後
+        // legacy 合併會把已刪預算帶回來（114 年度預算刪了按變更存儲又回復）；
+        // 刪除成功後由 succeededOps 清除待刪除紀錄。
         const orphanBudgetDeleteIds = Array.from(explicitDeleteBudgetIds).filter(
           (id) => !localBudgetIds.has(id) && !cloudBudgetFingerprints.has(id)
         );
-        if (orphanBudgetDeleteIds.length > 0) {
-          clearPendingDeletedBudgetIds(orphanBudgetDeleteIds);
+        if (perms.canManageBudgets) {
+          orphanBudgetDeleteIds.forEach((oldId) => {
+            ops.push({
+              kind: 'delete_budget',
+              id: oldId,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${oldId}`,
+              opType: OperationType.DELETE,
+              apply: (batch) => {
+                batch.delete(doc(budgetsCol, oldId));
+                batch.delete(doc(legacyBudgetsCol, oldId));
+              },
+              onSuccess: () => {
+                cloudBudgetFingerprints.delete(oldId);
+                cloudBudgetRollupFingerprints.delete(oldId);
+                cloudBudgetsMap.delete(oldId);
+                budgetCloudMetaMap.delete(oldId);
+              }
+            });
+          });
         }
       }
 
