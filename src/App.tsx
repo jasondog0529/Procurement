@@ -368,6 +368,7 @@ export default function App() {
   accessTokenRef.current = accessToken;
   const sheetSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sheetSyncInFlightRef = useRef<Promise<{ ok: boolean; spreadsheetUrl?: string; error?: string }> | null>(null);
+  const activeExecuteSignInRef = useRef<Promise<string | null> | null>(null);
   const prevCaseMutationSeqRef = useRef(localMutationSeq);
   const prevBudgetMutationSeqRef = useRef(localBudgetMutationSeq);
   const prevMetaSyncRef = useRef({ createdSheetUrl, lastDriveSyncAt });
@@ -1241,10 +1242,14 @@ export default function App() {
       return Promise.resolve(null);
     }
 
+    if (activeExecuteSignInRef.current) {
+      return activeExecuteSignInRef.current;
+    }
+
     setIsLoggingIn(true);
     setShowLoginStuckHint(false);
 
-    return googleSignIn({ forceConsent: options?.forceConsent })
+    const signInFlow = googleSignIn({ forceConsent: options?.forceConsent })
       .then((res) => {
         if (res) {
           setUser(res.user);
@@ -1266,9 +1271,15 @@ export default function App() {
         return null;
       })
       .finally(() => {
+        if (activeExecuteSignInRef.current === signInFlow) {
+          activeExecuteSignInRef.current = null;
+        }
         setIsLoggingIn(false);
         setShowLoginStuckHint(false);
       });
+
+    activeExecuteSignInRef.current = signInFlow;
+    return signInFlow;
   };
 
   const handleGoogleSignIn = () => {
@@ -1450,6 +1461,7 @@ export default function App() {
 
   const handleCancelPendingSignIn = () => {
     cancelPendingGoogleSignIn();
+    activeExecuteSignInRef.current = null;
     setIsLoggingIn(false);
     setShowLoginStuckHint(false);
   };
