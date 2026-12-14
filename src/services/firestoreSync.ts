@@ -1108,6 +1108,12 @@ export async function startFirestoreWorkspaceSync(
   const cloudPaymentDocIdsByCase = new Map<string, Set<string>>();
   const cloudBudgetsMap = new Map<string, BudgetItem>();
 
+  // 2026-12-14：待刪除清單的 orphan 清理必須等雲端快照到齊後才能執行。
+  // 若使用者登入後、快照載入前就刪除項目，pushDiff 會誤判「雲端沒有此項目」
+  // 而清掉待刪除紀錄，之後快照進來被刪項目又復活（114 年度預算刪了又出現）。
+  let casesSnapshotReceived = false;
+  let budgetsSnapshotReceived = false;
+
   let dashboardMeta: { hasValidServerCreatedAt: boolean; serverCreatedAt?: unknown } = {
     hasValidServerCreatedAt: false
   };
@@ -1547,6 +1553,9 @@ export async function startFirestoreWorkspaceSync(
           ? getDocsServerFirst(query(historyCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)))
           : Promise.resolve(null)
       ]);
+
+    casesSnapshotReceived = true;
+    budgetsSnapshotReceived = true;
 
     cloudMasterCaseMap.clear();
     cloudCaseFingerprints.clear();
@@ -3063,96 +3072,6 @@ export async function startFirestoreWorkspaceSync(
                   workspaceId: TEAM_WORKSPACE_ID,
                   keys: Object.keys(serializedCreate)
                 };
-                // 2026-12-11 診斷用（只印 log、不改行為）：預算寫得進、案件寫不進，
-                // 欄位檢查也通過，須看實際送出的酬載才知道規則擋下哪一項；確認後即可移除。
-                try {
-                  const diagMemberSnap = await getDocServerFirst(
-                    doc(
-                      db,
-                      'workspaces',
-                      TEAM_WORKSPACE_ID,
-                      'Permission_Management',
-                      emailToMemberDocId(userEmail)
-                    )
-                  );
-                  console.log('[DIAG member doc]', {
-                    exists: diagMemberSnap.exists(),
-                    role: diagMemberSnap.exists()
-                      ? (diagMemberSnap.data() as Record<string, unknown>).role
-                      : undefined,
-                    status: diagMemberSnap.exists()
-                      ? (diagMemberSnap.data() as Record<string, unknown>).status
-                      : undefined,
-                    email: diagMemberSnap.exists()
-                      ? (diagMemberSnap.data() as Record<string, unknown>).email
-                      : undefined
-                  });
-                } catch (diagErr) {
-                  console.log('[DIAG member doc read failed]', diagErr);
-                }
-                // 2026-12-11 診斷 v2：v1 證明成員文件、時間戳記、建立者、欄位數都正常，
-                // 但寫入仍被擋；這版把規則會檢查的每個值都印出來（含型別與長度），
-                // 以及 18 個必填欄位中缺了哪幾個，確認後即可移除。
-                const diagPayload = serializedCreate as Record<string, unknown>;
-                const diagRequiredKeys = [
-                  'id', 'workspaceId', 'caseNumber', 'caseName', 'category',
-                  'budgetAmount', 'tenderMethod', 'awardMethod',
-                  'currentStageId', 'currentStageName', 'progressPercentage',
-                  'nodes', 'createdAt', 'updatedAt',
-                  'createdByUid', 'createdByEmail',
-                  'serverCreatedAt', 'serverUpdatedAt'
-                ];
-                const diagStrLen = (v: unknown): number | string =>
-                  typeof v === 'string' ? v.length : 'not-string';
-                console.log('[DIAG Case_Master create]', {
-                  docId,
-                  authUid: user.uid,
-                  authEmail: userEmail,
-                  payloadId: diagPayload.id,
-                  idMatchesDocId: diagPayload.id === docId,
-                  workspaceIdValue: diagPayload.workspaceId,
-                  createdByUid: diagPayload.createdByUid,
-                  createdByEmail: diagPayload.createdByEmail,
-                  serverCreatedAtMethod: (diagPayload.serverCreatedAt as any)?._methodName,
-                  serverUpdatedAtMethod: (diagPayload.serverUpdatedAt as any)?._methodName,
-                  keysJoined: Object.keys(serializedCreate).join(','),
-                  missingRequiredKeys: diagRequiredKeys.filter((k) => !(k in diagPayload)),
-                  budgetAmount: diagPayload.budgetAmount,
-                  budgetAmountType: typeof diagPayload.budgetAmount,
-                  progressPercentage: diagPayload.progressPercentage,
-                  progressPercentageType: typeof diagPayload.progressPercentage,
-                  currentStageName: diagPayload.currentStageName,
-                  currentStageNameLen: diagStrLen(diagPayload.currentStageName),
-                  createdAt: diagPayload.createdAt,
-                  createdAtLen: diagStrLen(diagPayload.createdAt),
-                  updatedAt: diagPayload.updatedAt,
-                  updatedAtLen: diagStrLen(diagPayload.updatedAt),
-                  caseNumber: diagPayload.caseNumber,
-                  caseNumberLen: diagStrLen(diagPayload.caseNumber),
-                  caseNameLen: diagStrLen(diagPayload.caseName),
-                  tenderMethod: diagPayload.tenderMethod,
-                  awardMethod: diagPayload.awardMethod,
-                  category: diagPayload.category,
-                  currentStageId: diagPayload.currentStageId,
-                  fiscalYear: diagPayload.fiscalYear,
-                  fiscalYearType: typeof diagPayload.fiscalYear,
-                  noReservePrice: diagPayload.noReservePrice,
-                  noReservePriceType: typeof diagPayload.noReservePrice,
-                  hasPreInspection: diagPayload.hasPreInspection,
-                  hasPreInspectionType: typeof diagPayload.hasPreInspection,
-                  hasFollowOnExpansion: diagPayload.hasFollowOnExpansion,
-                  hasFollowOnExpansionType: typeof diagPayload.hasFollowOnExpansion,
-                  isCarryover: diagPayload.isCarryover,
-                  isCarryoverType: typeof diagPayload.isCarryover,
-                  nodesCount: Array.isArray(diagPayload.nodes)
-                    ? (diagPayload.nodes as unknown[]).length
-                    : 'not-array',
-                  tags: diagPayload.tags,
-                  memoLen:
-                    typeof diagPayload.memo === 'string'
-                      ? (diagPayload.memo as string).length
-                      : 'absent'
-                });
                 await setDoc(ref, serializedCreate);
                 return true;
               },
@@ -3415,6 +3334,7 @@ export async function startFirestoreWorkspaceSync(
         query(casesCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)),
         (snap) => {
           if (disposed || snap.metadata.hasPendingWrites) return;
+          casesSnapshotReceived = true;
           const nextIds = new Set<string>();
           let changedFromKnown = snap.size !== cloudMasterCaseMap.size;
 
@@ -3597,6 +3517,7 @@ export async function startFirestoreWorkspaceSync(
         query(budgetsCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)),
         (snap) => {
           if (disposed || snap.metadata.hasPendingWrites) return;
+          budgetsSnapshotReceived = true;
           const nextBudgets: BudgetItem[] = [];
           const nextIds = new Set<string>();
           let changedFromKnown = snap.size !== cloudBudgetFingerprints.size;
@@ -4999,7 +4920,7 @@ export async function startFirestoreWorkspaceSync(
         });
       }
 
-      if (explicitDeleteCaseIds && explicitDeleteCaseIds.size > 0) {
+      if (casesSnapshotReceived && explicitDeleteCaseIds && explicitDeleteCaseIds.size > 0) {
         const orphanDeleteIds = Array.from(explicitDeleteCaseIds).filter(
           (id) => !localCaseIds.has(id) && !cloudCaseFingerprints.has(id)
         );
@@ -5138,7 +5059,7 @@ export async function startFirestoreWorkspaceSync(
         });
       }
 
-      if (explicitDeleteBudgetIds && explicitDeleteBudgetIds.size > 0) {
+      if (budgetsSnapshotReceived && explicitDeleteBudgetIds && explicitDeleteBudgetIds.size > 0) {
         const orphanBudgetDeleteIds = Array.from(explicitDeleteBudgetIds).filter(
           (id) => !localBudgetIds.has(id) && !cloudBudgetFingerprints.has(id)
         );
