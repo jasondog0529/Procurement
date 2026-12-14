@@ -14,11 +14,7 @@ import {
   signOut,
   User
 } from 'firebase/auth';
-import {
-  getFirestore,
-  doc,
-  getDocFromServer
-} from 'firebase/firestore';
+import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 // Reuse app instance if already initialized
@@ -26,18 +22,10 @@ const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
-// 啟動時執行 Firestore 連線驗證（依 Firebase Integration 規範）
-async function testConnection() {
-  if (typeof window === 'undefined') return;
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration (Firestore client is offline).');
-    }
-  }
-}
-void testConnection();
+// 2026-12-10 移除啟動時對 `test/connection` 的連線驗證：該路徑在
+// firestore.rules 裡沒有任何 allow 規則（只有全域拒絕），每次開站都會
+// 先吃一次 Missing or insufficient permissions，純屬噪音，且會誤導
+// 以為同步本身壞了。Firestore 連線狀態改由實際同步流程的錯誤回報。
 
 export const SCOPES = [
   'https://www.googleapis.com/auth/drive',

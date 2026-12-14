@@ -1220,18 +1220,23 @@ export async function startFirestoreWorkspaceSync(
     }
 
     // 嚴格遵守上下層相依順序，且每批限制安全規則文件存取次數 (< 20 doc accesses/batch)：
-    // 1. Root/Meta/Member/Budget (<=10)
-    // 2. Case_Master (<=5，確保先落庫或獨立提交後子集合 existsAfter/getAfter 必通過)
-    // 3. Case_Timeline & Payment_Reimbursement (<=4，避免單批觸及規則 20 次讀取上限)
-    // 4. Delete Timeline/Payment (<=5) -> Delete Case/Budget (<=5)
-    // 5. Rollups / Visual_Dashboard / History (<=5)
+    // 2026-12-10 修復 Case_Master 寫入被擋：舊版規則每個案件操作展開後最多
+    // 66（新建）/ 215（更新）次文件查閱，遠超每操作 10 次、每批 20 次上限，
+    // 即使規則已改為單次查閱（每操作最多 4-6 次），仍把案件與子集合改為
+    // 逐筆提交（chunkSize 1），讓單一案件欄位有問題時只擋那一筆，不會整批
+    // 失敗，也不會再踩到批次上限。
+    // 1. Root/Meta/Member/Budget (<=5)
+    // 2. Case_Master (逐筆，確保先落庫後子集合 existsAfter/getAfter 必通過)
+    // 3. Case_Timeline & Payment_Reimbursement (逐筆)
+    // 4. Delete Timeline/Payment (<=2) -> Delete Case/Budget (<=2)
+    // 5. Rollups / Visual_Dashboard / History (<=2)
     const tiers: Array<{ kinds: SyncWriteOp['kind'][]; chunkSize: number }> = [
-      { kinds: ['meta_root', 'meta', 'member', 'budget'], chunkSize: 10 },
-      { kinds: ['case'], chunkSize: 5 },
-      { kinds: ['timeline', 'payment'], chunkSize: 2 },
-      { kinds: ['delete_timeline', 'delete_payment'], chunkSize: 5 },
-      { kinds: ['delete_case', 'delete_budget'], chunkSize: 5 },
-      { kinds: ['budget_rollup', 'dashboard', 'history'], chunkSize: 5 }
+      { kinds: ['meta_root', 'meta', 'member', 'budget'], chunkSize: 5 },
+      { kinds: ['case'], chunkSize: 1 },
+      { kinds: ['timeline', 'payment'], chunkSize: 1 },
+      { kinds: ['delete_timeline', 'delete_payment'], chunkSize: 2 },
+      { kinds: ['delete_case', 'delete_budget'], chunkSize: 2 },
+      { kinds: ['budget_rollup', 'dashboard', 'history'], chunkSize: 2 }
     ];
 
     const succeededOps: SyncWriteOp[] = [];
@@ -3040,7 +3045,13 @@ export async function startFirestoreWorkspaceSync(
                   docId
                 );
                 if (schemaErrs.length > 0) {
-                  console.warn('[Firestore Case_Master schema check]', docId, schemaErrs);
+                  // 2026-12-10：欄位不合規則時不要只 warn 後又去寫入，
+                  // 那樣 Firestore 只會回一句籠統的 Missing or insufficient
+                  // permissions，完全看不出是哪個欄位。直接拋出具體欄位，
+                  // 讓同步錯誤顯示真正原因。
+                  throw new Error(
+                    `[Case_Master ${docId} 欄位不合 Firestore 規則] ${schemaErrs.join('; ')}`
+                  );
                 }
                 nextMeta = {
                   hasValidServerCreatedAt: true,
