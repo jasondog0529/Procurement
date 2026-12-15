@@ -2,7 +2,7 @@
  * @file src/services/firebaseAuth.ts
  * @description Firebase Authentication、Cloud Firestore 初始化與 Google Workspace OAuth 2.0 授權管理模組。
  * - Firestore 供登入後跨桌機／手機自動雙向同步採購案件、預算科目與刪除歷程。
- * - Workspace Access Token 於記憶體＋sessionStorage 暫存（效期內重新整理不重跳登入），涵蓋 Drive、Sheets、Calendar、Docs、Forms 五大權限範圍。
+ * - Workspace Access Token 僅於瀏覽器記憶體暫存，涵蓋 Drive、Sheets、Calendar、Docs、Forms 五大權限範圍。
  * - 內建行動端／LINE／社群 App 內建瀏覽器（WebView）與 iframe 彈窗逾時保護。
  */
 import { initializeApp, getApps, getApp } from 'firebase/app';
@@ -200,58 +200,16 @@ export function mapFirebaseAuthError(error: any): GoogleAuthError {
 let isSigningIn = false;
 let activeSignInAbort: ((err: GoogleAuthError) => void) | null = null;
 
-// Access token 快取：記憶體 + sessionStorage（分頁範圍，關閉分頁即清除）。
-// 2026-12-14：原本只存記憶體，重新整理頁面就遺失憑證、被迫重新跳 Google
-// 登入彈窗，敏感範圍（完整 Drive）又觸發手機兩步驟確認。改存 sessionStorage
-// 後，效期內重新整理不再跳彈窗；憑證本身約 1 小時過期，風險範圍有限。
+// Cache the access token in memory ONLY (never in localStorage/sessionStorage)
 // Google OAuth 2.0 access tokens expire after 3600s; use a conservative 50-min cap to refresh proactively.
 const DEFAULT_TOKEN_TTL_MS = 50 * 60 * 1000;
-const TOKEN_STORAGE_KEY = 'progov.workspaceAccessToken.v1';
 let cachedAccessToken: string | null = null;
 let cachedAccessTokenExpiresAt = 0;
 let currentUser: User | null = null;
 
-const persistCachedAccessToken = () => {
-  try {
-    if (cachedAccessToken && cachedAccessTokenExpiresAt > Date.now()) {
-      window.sessionStorage.setItem(
-        TOKEN_STORAGE_KEY,
-        JSON.stringify({ token: cachedAccessToken, expiresAt: cachedAccessTokenExpiresAt })
-      );
-    } else {
-      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // sessionStorage 不可用時退回純記憶體快取
-  }
-};
-
-const restoreCachedAccessToken = () => {
-  try {
-    const raw = window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as { token?: unknown; expiresAt?: unknown };
-    if (
-      typeof parsed.token === 'string' &&
-      typeof parsed.expiresAt === 'number' &&
-      parsed.expiresAt > Date.now()
-    ) {
-      cachedAccessToken = parsed.token;
-      cachedAccessTokenExpiresAt = parsed.expiresAt;
-    } else {
-      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // 解析失敗視同無快取
-  }
-};
-
-restoreCachedAccessToken();
-
 export const clearCachedAccessToken = () => {
   cachedAccessToken = null;
   cachedAccessTokenExpiresAt = 0;
-  persistCachedAccessToken();
 };
 
 export const getAccessTokenExpiresAt = (): number => {
@@ -315,24 +273,10 @@ export const cancelPendingGoogleSignIn = () => {
 };
 
 /**
- * 執行 Google OAuth 彈窗登入（single-flight：併發呼叫共用同一個登入流程）。
- * 2026-12-14：重複／併發呼叫 signInWithPopup 會中斷前一次驗證事件，
- * 觸發 INTERNAL ASSERTION FAILED: Pending promise was never set。
+ * 執行 Google OAuth 彈窗登入。
  * 重要：須於使用者點擊事件中同步呼叫（前段不可有 await），以免 iOS Safari 封鎖彈窗。
  */
-let inFlightSignIn: Promise<{ user: User; accessToken: string } | null> | null = null;
-
-export const googleSignIn = (options?: {
-  forceConsent?: boolean;
-}): Promise<{ user: User; accessToken: string } | null> => {
-  if (inFlightSignIn) return inFlightSignIn;
-  inFlightSignIn = doGoogleSignIn(options).finally(() => {
-    inFlightSignIn = null;
-  });
-  return inFlightSignIn;
-};
-
-const doGoogleSignIn = async (options?: {
+export const googleSignIn = async (options?: {
   forceConsent?: boolean;
 }): Promise<{ user: User; accessToken: string } | null> => {
   // 必須在任何 await 之前同步發起 signInWithPopup，保留 Safari/Chrome 使用者手勢授權
@@ -353,9 +297,6 @@ const doGoogleSignIn = async (options?: {
 
   try {
     const popupPromise = signInWithPopup(auth, activeProvider);
-    // 逾時／取消時 guardPromise 先結束，底層 popupPromise 之後的 rejection
-    // 仍須接住，避免 unhandled rejection 干擾下一次登入。
-    popupPromise.catch(() => undefined);
 
     const guardPromise = new Promise<never>((_, reject) => {
       activeSignInAbort = (err) => reject(err);
@@ -388,7 +329,6 @@ const doGoogleSignIn = async (options?: {
 
     cachedAccessToken = credential.accessToken;
     cachedAccessTokenExpiresAt = Date.now() + computedTtlMs;
-    persistCachedAccessToken();
     currentUser = result.user;
     return { user: result.user, accessToken: cachedAccessToken };
   } catch (error: any) {

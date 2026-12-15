@@ -105,7 +105,6 @@ import {
   syncDriveResourcePermissions,
   syncSingleMemberDriveAccess,
   SYSTEM_DATABASE_FOLDER_NAME,
-  getCaseDriveChangeFingerprint,
   trashProcurementCaseFolder,
   verifyCaseNodesWithDrive,
   verifySingleNodeInDrive
@@ -368,7 +367,6 @@ export default function App() {
   accessTokenRef.current = accessToken;
   const sheetSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sheetSyncInFlightRef = useRef<Promise<{ ok: boolean; spreadsheetUrl?: string; error?: string }> | null>(null);
-  const activeExecuteSignInRef = useRef<Promise<string | null> | null>(null);
   const prevCaseMutationSeqRef = useRef(localMutationSeq);
   const prevBudgetMutationSeqRef = useRef(localBudgetMutationSeq);
   const prevMetaSyncRef = useRef({ createdSheetUrl, lastDriveSyncAt });
@@ -665,10 +663,43 @@ export default function App() {
         if (!targetSheetId) {
           return { ok: false, error: '尚未建立或綁定「消防局電信股_採購預算核銷總控庫」Google Sheet' };
         }
-        // D1 瘦身（2026-12-14）：Firestore 為唯一正本，Sheet 降為單向匯出／備查。
-        // 不再寫前讀回 Sheet 比對合併——團隊無人直接編輯 Sheet，讀回只會造成
-        // 雙寫衝突與故障被遮蔽（Case_Master 事件即因此延遲發現）。
-        // 手動雙向同步／還原工具（syncSheetCaseMasterWithFirestore 等）暫保留為救援路徑。
+        // 寫回前先安全比對 Sheet Case_Master 是否有新增人工列（不覆蓋已刪除或本機待寫入修改）
+        try {
+          const sheetSnap = await readProcurementMasterSheetSnapshot(targetSheetId, activeToken);
+          const snapBefore = latestSnapshotRef.current;
+          const reconciled = reconcileSheetCaseMasterWithAppCases({
+            sheetSnapshot: sheetSnap,
+            currentCases: snapBefore.cases,
+            currentBudgets: snapBefore.budgets,
+            caseHistory: snapBefore.caseHistory,
+            dirtyCaseIds: loadPendingDirtyCaseIds(),
+            deletedCaseIds: loadPendingDeletedCaseIds(),
+            fallbackActor: {
+              uid: firebaseUser?.uid || user?.uid,
+              email: normalizeEmail(firebaseUser?.email || user?.email) || undefined,
+              name: firebaseUser?.displayName || user?.displayName || undefined
+            }
+          });
+          if (reconciled.addedBudgetsCount > 0) {
+            const prevBudgetIds = new Set(snapBefore.budgets.map((b) => b.id));
+            const addedBudgetIds = reconciled.mergedBudgets
+              .filter((b) => !prevBudgetIds.has(b.id))
+              .map((b) => b.id);
+            replaceAllBudgets(reconciled.mergedBudgets, {
+              markDirty: false,
+              dirtyIds: addedBudgetIds
+            });
+          }
+          if (reconciled.addedFromSheetCount > 0) {
+            replaceAllCases(reconciled.mergedCases, {
+              markDirty: false,
+              dirtyIds: reconciled.modifiedCaseIds
+            });
+          }
+        } catch {
+          // Fallback silently to direct push if read-before-write encounters a transient error
+        }
+
         const snap = latestSnapshotRef.current;
         const syncRes = await syncProcurementSpreadsheet(
           targetSheetId,
@@ -1242,14 +1273,10 @@ export default function App() {
       return Promise.resolve(null);
     }
 
-    if (activeExecuteSignInRef.current) {
-      return activeExecuteSignInRef.current;
-    }
-
     setIsLoggingIn(true);
     setShowLoginStuckHint(false);
 
-    const signInFlow = googleSignIn({ forceConsent: options?.forceConsent })
+    return googleSignIn({ forceConsent: options?.forceConsent })
       .then((res) => {
         if (res) {
           setUser(res.user);
@@ -1271,15 +1298,9 @@ export default function App() {
         return null;
       })
       .finally(() => {
-        if (activeExecuteSignInRef.current === signInFlow) {
-          activeExecuteSignInRef.current = null;
-        }
         setIsLoggingIn(false);
         setShowLoginStuckHint(false);
       });
-
-    activeExecuteSignInRef.current = signInFlow;
-    return signInFlow;
   };
 
   const handleGoogleSignIn = () => {
@@ -1461,7 +1482,6 @@ export default function App() {
 
   const handleCancelPendingSignIn = () => {
     cancelPendingGoogleSignIn();
-    activeExecuteSignInRef.current = null;
     setIsLoggingIn(false);
     setShowLoginStuckHint(false);
   };
@@ -3160,44 +3180,18 @@ export default function App() {
     }
   };
 
-  // 開啟案件時「有變更才檢核」的指紋儲存（本機瀏覽器，不動 Firestore 資料結構）
-  const DRIVE_NODE_VERIFY_FINGERPRINT_KEY = 'progov.driveNodeVerifyFingerprint.v1';
-  const loadDriveNodeVerifyFingerprints = (): Record<string, string> => {
-    try {
-      const raw = window.localStorage.getItem(DRIVE_NODE_VERIFY_FINGERPRINT_KEY);
-      const parsed = raw ? JSON.parse(raw) : {};
-      return parsed && typeof parsed === 'object' ? parsed : {};
-    } catch {
-      return {};
-    }
-  };
-  const saveDriveNodeVerifyFingerprint = (caseId: string, fingerprint: string) => {
-    try {
-      const map = loadDriveNodeVerifyFingerprints();
-      map[caseId] = fingerprint;
-      window.localStorage.setItem(DRIVE_NODE_VERIFY_FINGERPRINT_KEY, JSON.stringify(map));
-    } catch {
-      // 本機儲存不可用時略過，下次開啟會再檢核一次
-    }
-  };
-
   // 1-C. 整案 22 節點一鍵比對 Google Drive 01~05 子資料夾，同步完成狀態（無檔案者不認定完成）
-  // silent 模式供「開啟案件時有變更才自動檢核」使用：不跳登入、不跳 toast，失敗靜默略過。
-  const syncAllNodesFromDrive = async (
-    caseItem: ProcurementCase,
-    options?: { silent?: boolean; fingerprintToStore?: string | null }
-  ): Promise<boolean> => {
-    const silent = options?.silent === true;
-    if (!canUserEditCase(workspaceAccess, caseItem)) {
-      if (!silent) {
-        ensurePermission(false, '您目前沒有此採購案之全案 Drive 同步檢核權限。');
-      }
-      return false;
+  const handleSyncAllNodesFromDrive = async (caseItem: ProcurementCase) => {
+    if (
+      !ensurePermission(
+        canUserEditCase(workspaceAccess, caseItem),
+        '您目前沒有此採購案之全案 Drive 同步檢核權限。'
+      )
+    ) {
+      return;
     }
-    const token = silent
-      ? getCachedAccessToken() || accessTokenRef.current
-      : await requireToken();
-    if (!token) return false;
+    const token = await requireToken();
+    if (!token) return;
 
     setIsDriveVerifying(true);
     try {
@@ -3209,13 +3203,11 @@ export default function App() {
         requireSharedTeamRoot: isTeamNonAdmin
       });
       if (!res.caseFolderFound) {
-        if (!silent) {
-          showToast(
-            `雲端硬碟「📁 採購管理總目錄」尚未找到「${caseItem.caseNumber}」資料夾，請先點擊建立 Drive 標準目錄。`,
-            'error'
-          );
-        }
-        return false;
+        showToast(
+          `雲端硬碟「📁 採購管理總目錄」尚未找到「${caseItem.caseNumber}」資料夾，請先點擊建立 Drive 標準目錄。`,
+          'error'
+        );
+        return;
       }
 
       const nowIso = new Date().toISOString();
@@ -3247,86 +3239,17 @@ export default function App() {
       applyCaseNodesBatch(caseItem.id, updatedNodes, res.caseFolderId, res.caseFolderUrl);
       scheduleGoogleSheetSync();
 
-      // 記錄變更指紋：自動模式存檢核前算好的指紋（檢核期間新增的檔案下次開啟仍會被偵測）；
-      // 手動模式檢核後補算一次（1 次呼叫），讓之後開啟案件可直接跳過。
-      // 若本次檢核更正了資料夾綁定（例如原誤綁承辦人個人夾、改綁共用夾），
-      // 指紋改以新資料夾計算，避免下次開啟又誤判變更重跑。
-      const folderRebound =
-        Boolean(res.caseFolderId) && res.caseFolderId !== caseItem.driveRootFolderId;
-      const fingerprint =
-        options?.fingerprintToStore !== undefined && !folderRebound
-          ? options.fingerprintToStore
-          : await getCaseDriveChangeFingerprint(res.caseFolderId, token);
-      if (fingerprint) {
-        saveDriveNodeVerifyFingerprint(caseItem.id, fingerprint);
-      }
-
-      if (!silent) {
-        showToast(
-          `已完成 Google Drive 資料夾檔案核對：共有 ${res.verifiedCount} 個節點備齊檔案（已完成），${res.missingCount} 個節點尚缺對應檔案。`,
-          res.verifiedCount > 0 ? 'success' : 'info',
-          res.caseFolderUrl ? { url: res.caseFolderUrl, label: '開啟 Drive 目錄' } : undefined
-        );
-      }
-      return true;
+      showToast(
+        `已完成 Google Drive 資料夾檔案核對：共有 ${res.verifiedCount} 個節點備齊檔案（已完成），${res.missingCount} 個節點尚缺對應檔案。`,
+        res.verifiedCount > 0 ? 'success' : 'info',
+        res.caseFolderUrl ? { url: res.caseFolderUrl, label: '開啟 Drive 目錄' } : undefined
+      );
     } catch (err: any) {
-      if (silent) {
-        console.warn('自動檢核 Google Drive 節點狀態失敗（略過）:', err);
-      } else {
-        handleWorkspaceApiError('同步檢核 Google Drive', err);
-      }
-      return false;
+      handleWorkspaceApiError('同步檢核 Google Drive', err);
     } finally {
       setIsDriveVerifying(false);
     }
   };
-
-  const handleSyncAllNodesFromDrive = async (caseItem: ProcurementCase): Promise<void> => {
-    await syncAllNodesFromDrive(caseItem);
-  };
-
-  // 開啟案件詳情時：先以 1 次呼叫檢查 Drive 資料夾有無變更，有變更才自動檢核節點
-  //（Ko 原則 2026-12-14：不耗 Drive API 為主，有變更再更新；手動檢核按鈕保留）
-  const autoVerifyInFlightRef = useRef<Set<string>>(new Set());
-  const maybeAutoVerifyCaseNodesFromDrive = async (caseItem: ProcurementCase) => {
-    if (autoVerifyInFlightRef.current.has(caseItem.id)) return;
-    if (!canUserEditCase(workspaceAccessRef.current, caseItem)) return;
-    // 嚴格共用優先：共用總目錄尚未解析成功時不自動檢核，
-    // 避免靜默比中個人備份鏡像夾並改寫案件資料夾綁定。
-    if (!sharedDriveConfigRef.current?.sharedDriveRootFolderId) return;
-    const token = getCachedAccessToken() || accessTokenRef.current;
-    if (!token) return;
-    autoVerifyInFlightRef.current.add(caseItem.id);
-    try {
-      const fingerprint = await getCaseDriveChangeFingerprint(
-        caseItem.driveRootFolderId,
-        token
-      );
-      if (
-        fingerprint !== null &&
-        fingerprint === loadDriveNodeVerifyFingerprints()[caseItem.id]
-      ) {
-        return; // 無變更，不再耗 API
-      }
-      await syncAllNodesFromDrive(caseItem, {
-        silent: true,
-        fingerprintToStore: fingerprint
-      });
-    } catch (err) {
-      console.warn('開啟案件自動檢核 Drive 節點失敗（略過）:', err);
-    } finally {
-      autoVerifyInFlightRef.current.delete(caseItem.id);
-    }
-  };
-
-  useEffect(() => {
-    if (!isDetailOpen || !activeDetailCaseId) return;
-    const caseItem = latestSnapshotRef.current.cases.find(
-      (c) => c.id === activeDetailCaseId
-    );
-    if (caseItem) void maybeAutoVerifyCaseNodesFromDrive(caseItem);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDetailOpen, activeDetailCaseId]);
 
   // 1-D. 一鍵批次比對「具編修權限之採購案件」的 Google Drive 01~05 資料夾檔案，一次更新節點完成狀態
   const handleSyncAllCasesFromDrive = async () => {

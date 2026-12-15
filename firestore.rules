@@ -280,28 +280,61 @@ service cloud.firestore {
         && data.serverUpdatedAt == request.time
         && (
           isAdminData(member, workspaceId)
-          // 2026-12-11 瘦身：原本此分支用 data.diff(old).affectedKeys().hasOnly([47 鍵])
-          // 檢查可改欄位，但 diff() 本身求值昂貴，加上其餘檢查會衝破單次請求
-          // 1,000 運算式上限，導致承辦人更新案件也被擋。該白名單等於「全部欄位
-          // 扣掉 5 個不可變欄位」，而不可變欄位已有上方檢查把關、其餘欄位有
-          // isValidTeamProcurementCase 把關，因此直接拿掉 diff 檢查，語意不變。
-          || (hasPermData(member, workspaceId, 'canEditAllCases') || isHandlerData(member, workspaceId))
-          // 同上：此分支白名單比上一個只少 assignedToEmail（不可改指派對象），
-          // 其餘皆由不可變欄位檢查與驗證器把關；改為直接比對 assignedToEmail
-          // 是否未變，語意相同但便宜得多。
+          || ((hasPermData(member, workspaceId, 'canEditAllCases') || isHandlerData(member, workspaceId)) && data.diff(old).affectedKeys().hasOnly([
+            'caseNumber', 'caseName', 'category', 'fiscalYear', 'budgetItemId', 'budgetCode',
+            'budgetAmount', 'awardAmount', 'reimbursedAmount', 'reimbursementRate',
+            'tenderMethod', 'awardMethod',
+            'noReservePrice', 'hasPreInspection', 'legalBasisArticle',
+            'contractorName', 'contractorContact', 'contractorEmail',
+            'contractStartDate', 'contractEndDate', 'paymentFrequency', 'installments',
+            'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
+            'currentStageId', 'currentStageName', 'nextDeadlineNode', 'nextDeadlineDate',
+            'daysRemaining', 'progressPercentage', 'nodes', 'createdAt', 'updatedAt',
+            'tags', 'memo',
+            'hasFollowOnExpansion', 'followOnExpansion', 'isCarryover', 'sourceFiscalYear', 'parentCaseId', 'parentCaseNumber',
+            'createdByName', 'assignedToEmail', 'assignedToName', 'serverUpdatedAt'
+          ]))
           || (hasPermData(member, workspaceId, 'canEditOwnCases')
             && ((('createdByUid' in old) && old.createdByUid == request.auth.uid)
               || (('createdByEmail' in old) && old.createdByEmail is string && old.createdByEmail.lower() == currentEmail())
               || (('assignedToEmail' in old) && old.assignedToEmail is string && old.assignedToEmail.lower() == currentEmail()))
-            && ((!('assignedToEmail' in data) && !('assignedToEmail' in old))
-              || (('assignedToEmail' in data) && ('assignedToEmail' in old) && data.assignedToEmail == old.assignedToEmail)))
-          // 2026-12-11 瘦身（續）：以下三個分支（僅有 canCreateCase /
-          // canManageBilling / canManageBudgets 的身分）原本各用一次
-          // data.diff(old) 加小白名單，但 diff() 本身求值昂貴，實測承辦人
-          // 更新仍會衝破 1,000 運算式上限；且這三種身分的案件更新本來就是
-          // 邊緣路徑，團隊日常更新走管理員或承辦人／可編輯全部／可編輯自己
-          // 三條分支。先移除這三個分支，日後若有需要再以便宜的欄位比對
-          // 方式加回。
+            && data.diff(old).affectedKeys().hasOnly([
+              'caseNumber', 'caseName', 'category', 'fiscalYear', 'budgetItemId', 'budgetCode',
+              'budgetAmount', 'awardAmount', 'reimbursedAmount', 'reimbursementRate',
+              'tenderMethod', 'awardMethod',
+              'noReservePrice', 'hasPreInspection', 'legalBasisArticle',
+              'contractorName', 'contractorContact', 'contractorEmail',
+              'contractStartDate', 'contractEndDate', 'paymentFrequency', 'installments',
+              'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
+              'currentStageId', 'currentStageName', 'nextDeadlineNode', 'nextDeadlineDate',
+              'daysRemaining', 'progressPercentage', 'nodes', 'createdAt', 'updatedAt',
+              'tags', 'memo',
+              'hasFollowOnExpansion', 'followOnExpansion', 'isCarryover', 'sourceFiscalYear', 'parentCaseId', 'parentCaseNumber',
+              'createdByName', 'serverUpdatedAt'
+            ]))
+          || (hasPermData(member, workspaceId, 'canCreateCase')
+            && ((('createdByUid' in old) && old.createdByUid == request.auth.uid)
+              || (('createdByEmail' in old) && old.createdByEmail is string && old.createdByEmail.lower() == currentEmail())
+              || (('assignedToEmail' in old) && old.assignedToEmail is string && old.assignedToEmail.lower() == currentEmail()))
+            && data.diff(old).affectedKeys().hasOnly([
+              'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
+              'nodes', 'updatedAt', 'serverUpdatedAt'
+            ]))
+          || (hasPermData(member, workspaceId, 'canManageBilling')
+            && (
+              (memberRoleData(member) == 'accountant')
+              || (('createdByUid' in old) && old.createdByUid == request.auth.uid)
+              || (('createdByEmail' in old) && old.createdByEmail is string && old.createdByEmail.lower() == currentEmail())
+              || (('assignedToEmail' in old) && old.assignedToEmail is string && old.assignedToEmail.lower() == currentEmail())
+            )
+            && data.diff(old).affectedKeys().hasOnly([
+              'paymentFrequency', 'contractStartDate', 'contractEndDate', 'installments',
+              'reimbursedAmount', 'reimbursementRate', 'updatedAt', 'serverUpdatedAt'
+            ]))
+          || (hasPermData(member, workspaceId, 'canManageBudgets')
+            && data.diff(old).affectedKeys().hasOnly([
+              'budgetItemId', 'budgetCode', 'updatedAt', 'serverUpdatedAt'
+            ]))
         );
     }
 
@@ -582,17 +615,6 @@ service cloud.firestore {
         && data.serverUpdatedAt is timestamp;
     }
 
-    // 2026-12-11 瘦身：舊版驗證器（52 鍵 hasOnly 白名單 + 約 50 項逐欄位檢查）
-    // 讓一份「完全合法」的酬載在求值時超過 Firestore 單次請求 1,000 個運算式
-    // 的上限，規則引擎直接以 Missing or insufficient permissions 拒絕寫入
-    // （模擬器實測：T1 原酬載被擋，錯誤為 maximum of 1000 expressions；
-    // 把驗證器換成 return true 後同一筆寫入立即通過；預算因驗證器較小
-    // 未超上限所以寫得進）。諷刺的是資料越合法越容易被擋。
-    // 新版規則內只保留結構性關鍵檢查（必填鍵、身分一致、枚舉、範圍、
-    // 時間戳記），其餘逐欄位檢查改由客戶端 validateSerializedTeamCasePayload
-    //（src/services/firestoreSerializers.ts，與舊版規則一一對照）在寫入前
-    // 完整執行；序列化器也只會產出白名單內的欄位。另以 keys().size() <= 52
-    // 便宜地限制欄位總數，避免無上限塞欄位。
     function isValidTeamProcurementCase(data, workspaceId, caseId) {
       return data.keys().hasAll([
           'id', 'workspaceId', 'caseNumber', 'caseName', 'category',
@@ -602,23 +624,71 @@ service cloud.firestore {
           'createdByUid', 'createdByEmail',
           'serverCreatedAt', 'serverUpdatedAt'
         ])
-        && data.keys().size() <= 52
+        && data.keys().hasOnly([
+          'id', 'workspaceId', 'caseNumber', 'caseName', 'category',
+          'fiscalYear', 'budgetItemId', 'budgetCode', 'budgetAmount', 'awardAmount',
+          'reimbursedAmount', 'reimbursementRate',
+          'tenderMethod', 'awardMethod', 'noReservePrice', 'hasPreInspection', 'legalBasisArticle',
+          'contractorName', 'contractorContact', 'contractorEmail',
+          'contractStartDate', 'contractEndDate', 'paymentFrequency', 'installments',
+          'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
+          'currentStageId', 'currentStageName', 'nextDeadlineNode', 'nextDeadlineDate',
+          'daysRemaining', 'progressPercentage', 'nodes',
+          'createdAt', 'updatedAt', 'tags', 'memo',
+          'hasFollowOnExpansion', 'followOnExpansion', 'isCarryover', 'sourceFiscalYear', 'parentCaseId', 'parentCaseNumber',
+          'createdByUid', 'createdByEmail', 'createdByName', 'assignedToEmail', 'assignedToName',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
         && data.id is string && data.id == caseId && isValidId(data.id)
         && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
         && data.caseNumber is string && data.caseNumber.size() > 0 && data.caseNumber.size() <= 100
         && data.caseName is string && data.caseName.size() > 0 && data.caseName.size() <= 300
         && data.category is string && data.category in ['勞務', '財物', '工程']
+        && isOptionalNumber(data, 'fiscalYear')
+        && isOptionalString(data, 'budgetItemId', 128)
+        && isOptionalString(data, 'budgetCode', 100)
         && (data.budgetAmount is int || data.budgetAmount is float) && data.budgetAmount >= 0
+        && isOptionalNumber(data, 'awardAmount')
+        && isOptionalNumber(data, 'reimbursedAmount')
+        && isOptionalNumber(data, 'reimbursementRate')
         && data.tenderMethod is string && data.tenderMethod.size() > 0 && data.tenderMethod.size() <= 200
         && data.awardMethod is string && data.awardMethod.size() > 0 && data.awardMethod.size() <= 200
+        && isOptionalBool(data, 'noReservePrice')
+        && isOptionalBool(data, 'hasPreInspection')
+        && isOptionalString(data, 'legalBasisArticle', 500)
+        && isOptionalString(data, 'contractorName', 200)
+        && isOptionalString(data, 'contractorContact', 200)
+        && isOptionalString(data, 'contractorEmail', 200)
+        && isOptionalString(data, 'contractStartDate', 40)
+        && isOptionalString(data, 'contractEndDate', 40)
+        && (!('paymentFrequency' in data) || (data.paymentFrequency is string && data.paymentFrequency in ['once', 'monthly', 'quarterly', 'semiannual', 'milestone']))
+        && (!('installments' in data) || (data.installments is list && data.installments.size() <= 120 && (data.installments.size() == 0 || data.installments[0] is map)))
+        && isOptionalString(data, 'driveRootFolderId', 200)
+        && isOptionalString(data, 'driveRootFolderUrl', 1000)
+        && isOptionalString(data, 'spreadsheetId', 200)
+        && isOptionalString(data, 'spreadsheetUrl', 1000)
         && data.currentStageId is string && data.currentStageId in ['stage_1_prep', 'stage_2_tender', 'stage_3_award', 'stage_4_execution', 'stage_5_acceptance']
         && data.currentStageName is string && data.currentStageName.size() > 0 && data.currentStageName.size() <= 100
+        && isOptionalString(data, 'nextDeadlineNode', 200)
+        && isOptionalString(data, 'nextDeadlineDate', 40)
+        && isOptionalNumber(data, 'daysRemaining')
         && (data.progressPercentage is int || data.progressPercentage is float) && data.progressPercentage >= 0 && data.progressPercentage <= 100
-        && data.nodes is list && data.nodes.size() <= 30
+        && data.nodes is list && data.nodes.size() <= 30 && (data.nodes.size() == 0 || data.nodes[0] is map)
         && data.createdAt is string && data.createdAt.size() <= 60
         && data.updatedAt is string && data.updatedAt.size() <= 60
+        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 20 && (data.tags.size() == 0 || data.tags[0] is string)))
+        && isOptionalString(data, 'memo', 4000)
+        && isOptionalBool(data, 'hasFollowOnExpansion')
+        && isOptionalFollowOnExpansion(data)
+        && isOptionalBool(data, 'isCarryover')
+        && isOptionalNumber(data, 'sourceFiscalYear')
+        && isOptionalString(data, 'parentCaseId', 128)
+        && isOptionalString(data, 'parentCaseNumber', 100)
         && data.createdByUid is string && data.createdByUid.size() > 0 && data.createdByUid.size() <= 128
         && data.createdByEmail is string && data.createdByEmail.size() > 0 && data.createdByEmail.size() <= 200
+        && isOptionalString(data, 'createdByName', 120)
+        && isOptionalString(data, 'assignedToEmail', 200)
+        && isOptionalString(data, 'assignedToName', 120)
         && data.serverCreatedAt is timestamp
         && data.serverUpdatedAt is timestamp;
     }

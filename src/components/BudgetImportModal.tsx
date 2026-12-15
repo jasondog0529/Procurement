@@ -1,12 +1,11 @@
 /**
  * @file src/components/BudgetImportModal.tsx
  * @description 純本機離線年度預算匯入與跨年度結轉精靈（無需任何外部 API Key）。
- * 提供五種高效率預算建立模式：
- * 1. 歲出預算書 PDF 上傳辨識（歲出計畫說明提要與各項費用明細表，勾選後匯入）
- * 2. 電信股標準預算清冊快速建置（支援線上編修會計年度、科目代碼與金額後勾選匯入）
- * 3. Excel / 主計報表複製貼上解析（支援 Tab 分隔或逗號分隔）
- * 4. 標準 UTF-8 CSV 檔案上傳匯入與範本下載（採 Upsert 防重覆機制）
- * 5. 從去年度預算一鍵參照結轉（自動帶入去年度核定額與實支額作為編列基準）
+ * 提供四種高效率預算建立模式：
+ * 1. 電信股標準預算清冊快速建置（支援線上編修會計年度、科目代碼與金額後勾選匯入）
+ * 2. Excel / 主計報表複製貼上解析（支援 Tab 分隔或逗號分隔）
+ * 3. 標準 UTF-8 CSV 檔案上傳匯入與範本下載（採 Upsert 防重覆機制）
+ * 4. 從去年度預算一鍵參照結轉（自動帶入去年度核定額與實支額作為編列基準）
  */
 import React, { useEffect, useMemo, useState } from 'react';
 import { BudgetItem } from '../types/procurement';
@@ -18,10 +17,6 @@ import {
   ParsedBudgetRow
 } from '../services/budgetDefaults';
 import {
-  parseBudgetPdfFile,
-  PdfBudgetCandidate
-} from '../services/budgetPdfImport';
-import {
   AlertCircle,
   CheckCircle2,
   ClipboardPaste,
@@ -29,10 +24,8 @@ import {
   Download,
   FileCheck2,
   FileSpreadsheet,
-  FileText,
   History,
   ListChecks,
-  Loader2,
   RotateCcw,
   Upload,
   X
@@ -53,17 +46,7 @@ export const BudgetImportModal: React.FC<BudgetImportModalProps> = ({
   existingBudgets,
   onImportBudgets
 }) => {
-  const [mode, setMode] = useState<'pdf' | 'preset' | 'paste' | 'csv' | 'carryover'>('pdf');
-  // PDF 上傳辨識狀態
-  const [pdfCandidates, setPdfCandidates] = useState<PdfBudgetCandidate[]>([]);
-  const [pdfWarnings, setPdfWarnings] = useState<string[]>([]);
-  const [pdfFiscalYear, setPdfFiscalYear] = useState<number>(0);
-  const [pdfFileName, setPdfFileName] = useState<string>('');
-  const [pdfParsing, setPdfParsing] = useState<boolean>(false);
-  const [pdfError, setPdfError] = useState<string>('');
-  const [selectedPdfIndexes, setSelectedPdfIndexes] = useState<number[]>([]);
-  const [pdfBranchCode, setPdfBranchCode] = useState<string>('08');
-  const [pdfBranchName, setPdfBranchName] = useState<string>('08救災救護指揮業務');
+  const [mode, setMode] = useState<'preset' | 'paste' | 'csv' | 'carryover'>('preset');
   const [pasteText, setPasteText] = useState<string>(
     `${targetYear}\t${targetYear}-08-2000-2069-06\t無線電中繼站設備維護費\t經常門\t消防業務-消防工作-08救災救護指揮業務-2000業務費-2069設施及機械設備養護費-無線電中繼站設備維護費\t980000\t950000\t932000\t是\t依實作核銷`
   );
@@ -96,14 +79,7 @@ export const BudgetImportModal: React.FC<BudgetImportModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
-    setMode('pdf');
-    setPdfCandidates([]);
-    setPdfWarnings([]);
-    setPdfFiscalYear(0);
-    setPdfFileName('');
-    setPdfParsing(false);
-    setPdfError('');
-    setSelectedPdfIndexes([]);
+    setMode('preset');
     const initialYear = targetYear || 116;
     const nextItems = rebuildPresetItemsForYear(initialYear);
     setPresetYear(initialYear);
@@ -201,92 +177,6 @@ export const BudgetImportModal: React.FC<BudgetImportModalProps> = ({
       setMode('paste');
     };
     reader.readAsText(file, 'UTF-8');
-  };
-
-  // 上傳歲出預算書 PDF 並辨識明細項目
-  const handlePdfFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setPdfParsing(true);
-    setPdfError('');
-    setPdfFileName(file.name);
-    try {
-      const result = await parseBudgetPdfFile(file);
-      setPdfCandidates(result.candidates);
-      setPdfWarnings(result.warnings);
-      setPdfFiscalYear(result.fiscalYear);
-      setSelectedPdfIndexes(result.candidates.map((_, idx) => idx));
-    } catch (err) {
-      setPdfCandidates([]);
-      setPdfWarnings([]);
-      setSelectedPdfIndexes([]);
-      setPdfError(
-        `PDF 解析失敗：${err instanceof Error ? err.message : String(err)}。請確認檔案為文字型歲出明細表 PDF。`
-      );
-    } finally {
-      setPdfParsing(false);
-    }
-  };
-
-  const togglePdfIndex = (idx: number) => {
-    setSelectedPdfIndexes(prev =>
-      prev.includes(idx) ? prev.filter(i => i !== idx) : [...prev, idx]
-    );
-  };
-
-  // 匯入 PDF 勾選項目（採 Upsert 防重複）
-  const handleConfirmPdfImport = () => {
-    const selected = pdfCandidates.filter((_, idx) => selectedPdfIndexes.includes(idx));
-    if (selected.length === 0) return;
-
-    const nowIso = new Date().toISOString();
-    const mapped: BudgetItem[] = selected.map(candidate => {
-      const branchCode = candidate.branchCode || pdfBranchCode.trim() || '08';
-      const branchPlan = candidate.branchName
-        ? `${branchCode}${candidate.branchName}`
-        : pdfBranchName.trim() || `${branchCode}救災救護指揮業務`;
-      const budgetCode = `${candidate.fiscalYear}-${branchCode}-${candidate.primaryCode}-${candidate.secondaryCode}-${candidate.budgetCode.split('-').pop()}`;
-      const existing = existingBudgets.find(
-        b =>
-          b.fiscalYear === candidate.fiscalYear &&
-          b.budgetCode.toLowerCase() === budgetCode.toLowerCase()
-      );
-      const primaryCategory = `${candidate.primaryCode}${candidate.primaryName}`;
-      const secondaryCategory = `${candidate.secondaryCode}${candidate.secondaryName}`;
-      return {
-        id: existing ? existing.id : `budget-${budgetCode.toLowerCase()}`,
-        fiscalYear: candidate.fiscalYear,
-        budgetCode,
-        subjectName: candidate.subjectName,
-        accountType: candidate.accountType,
-        planPrefix: candidate.planPrefix,
-        branchPlan,
-        primaryCategory,
-        secondaryCategory,
-        budgetSource: buildBudgetHierarchySource({
-          planPrefix: candidate.planPrefix,
-          branchPlan,
-          primaryCategory,
-          secondaryCategory,
-          subjectName: candidate.subjectName
-        }),
-        unit: candidate.unit,
-        quantity: candidate.quantity,
-        unitPrice: candidate.unitPrice,
-        approvedAmount: candidate.approvedAmount,
-        adjustedAmount: existing?.adjustedAmount ?? 0,
-        lastYearApproved: existing?.lastYearApproved,
-        lastYearExecuted: existing?.lastYearExecuted,
-        targetUtilizationRate: existing?.targetUtilizationRate ?? 95,
-        isRecurring: existing?.isRecurring ?? true,
-        notes: candidate.notes,
-        updatedAt: nowIso
-      };
-    });
-
-    onImportBudgets(mapped);
-    onClose();
   };
 
   // 匯入標準清冊勾選項目（採 Upsert 防重複）
@@ -449,7 +339,7 @@ export const BudgetImportModal: React.FC<BudgetImportModalProps> = ({
                 {targetYear} 年度預算科目建置與跨年度結轉精靈
               </h3>
               <p className="text-xs text-slate-300">
-                純本機快速建置，支援預算書 PDF 上傳辨識、電信股標準清冊套用、Excel 報表貼上解析、CSV 匯入與去年度結轉
+                純本機快速建置，支援電信股標準清冊套用、Excel 報表貼上解析、CSV 匯入與去年度結轉
               </p>
             </div>
           </div>
@@ -467,19 +357,6 @@ export const BudgetImportModal: React.FC<BudgetImportModalProps> = ({
         <div className="px-6 pt-4 pb-2 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center gap-2 text-xs shrink-0">
           <button
             type="button"
-            onClick={() => setMode('pdf')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl font-bold transition-colors ${
-              mode === 'pdf'
-                ? 'bg-indigo-600 text-white'
-                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span>1. 預算書 PDF 上傳辨識</span>
-          </button>
-
-          <button
-            type="button"
             onClick={() => setMode('preset')}
             className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl font-bold transition-colors ${
               mode === 'preset'
@@ -488,7 +365,7 @@ export const BudgetImportModal: React.FC<BudgetImportModalProps> = ({
             }`}
           >
             <ListChecks className="w-3.5 h-3.5" />
-            <span>2. 電信股標準預算清冊 (15筆)</span>
+            <span>1. 電信股標準預算清冊 (15筆)</span>
           </button>
 
           <button
@@ -501,7 +378,7 @@ export const BudgetImportModal: React.FC<BudgetImportModalProps> = ({
             }`}
           >
             <ClipboardPaste className="w-3.5 h-3.5" />
-            <span>3. Excel / 主計報表貼上解析</span>
+            <span>2. Excel / 主計報表貼上解析</span>
           </button>
 
           <button
@@ -514,7 +391,7 @@ export const BudgetImportModal: React.FC<BudgetImportModalProps> = ({
             }`}
           >
             <Upload className="w-3.5 h-3.5" />
-            <span>4. 上傳 CSV / 下載範本</span>
+            <span>3. 上傳 CSV / 下載範本</span>
           </button>
 
           <button
@@ -527,200 +404,12 @@ export const BudgetImportModal: React.FC<BudgetImportModalProps> = ({
             }`}
           >
             <History className="w-3.5 h-3.5" />
-            <span>5. 參照去年度 ({targetYear - 1}) 結轉</span>
+            <span>4. 參照去年度 ({targetYear - 1}) 結轉</span>
           </button>
         </div>
 
         {/* Body */}
         <div className="p-6 overflow-y-auto space-y-5 flex-1 text-slate-800 text-xs">
-          {mode === 'pdf' && (
-            <div className="space-y-4">
-              <div className="p-6 border-2 border-dashed border-slate-300 rounded-2xl text-center space-y-3 bg-white">
-                <FileText className="w-8 h-8 text-indigo-500 mx-auto" />
-                <div className="font-bold text-slate-800 text-sm">
-                  上傳歲出預算書 PDF（歲出計畫說明提要與各項費用明細表）
-                </div>
-                <p className="text-slate-500">
-                  系統將自動辨識分支計畫、用途別科目與明細項目（單位／數量／單價／預算數／說明），
-                  勾選要新增的項目後匯入。同年度相同科目代碼已存在時自動覆蓋更新，不會重複建立。
-                </p>
-                <label className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold cursor-pointer">
-                  {pdfParsing ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Upload className="w-4 h-4" />
-                  )}
-                  <span>{pdfParsing ? '辨識中…' : '選擇 PDF 檔案'}</span>
-                  <input
-                    type="file"
-                    accept="application/pdf,.pdf"
-                    onChange={handlePdfFileUpload}
-                    disabled={pdfParsing}
-                    className="hidden"
-                  />
-                </label>
-                {pdfFileName && !pdfParsing && (
-                  <div className="text-slate-500">
-                    已上傳：<span className="font-semibold text-slate-700">{pdfFileName}</span>
-                    {pdfFiscalYear > 0 && (
-                      <span>
-                        （辨識年度：民國 {pdfFiscalYear} 年度，共 {pdfCandidates.length} 筆明細）
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {pdfError && (
-                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-1.5 text-rose-800">
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                  <span>{pdfError}</span>
-                </div>
-              )}
-
-              {pdfWarnings.length > 0 && (
-                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-1 text-amber-800">
-                  {pdfWarnings.map((warning, i) => (
-                    <div key={i} className="flex items-start gap-1.5">
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                      <span>{warning}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {pdfCandidates.length > 0 && (
-                <>
-                  {pdfCandidates.some(c => !c.branchCode) && (
-                    <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl flex flex-wrap items-center gap-3">
-                      <span className="font-bold text-slate-700">
-                        分支計畫標題前項目之歸屬：
-                      </span>
-                      <label className="inline-flex items-center gap-1.5">
-                        <span>分支代碼</span>
-                        <input
-                          type="text"
-                          value={pdfBranchCode}
-                          onChange={(e) => setPdfBranchCode(e.target.value)}
-                          className="w-14 px-2 py-1 bg-white border border-slate-300 rounded-lg font-mono font-bold text-center"
-                        />
-                      </label>
-                      <label className="inline-flex items-center gap-1.5">
-                        <span>分支計畫名稱</span>
-                        <input
-                          type="text"
-                          value={pdfBranchName}
-                          onChange={(e) => setPdfBranchName(e.target.value)}
-                          className="w-52 px-2 py-1 bg-white border border-slate-300 rounded-lg font-bold"
-                        />
-                      </label>
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-bold text-slate-800">
-                      辨識結果（已選 {selectedPdfIndexes.length} / {pdfCandidates.length} 筆，合計{' '}
-                      <strong className="font-mono tabular-nums">
-                        NT${' '}
-                        {pdfCandidates
-                          .filter((_, idx) => selectedPdfIndexes.includes(idx))
-                          .reduce((sum, c) => sum + c.approvedAmount, 0)
-                          .toLocaleString()}
-                      </strong>
-                      ）
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedPdfIndexes(pdfCandidates.map((_, idx) => idx))}
-                        className="px-2.5 py-1.5 bg-white hover:bg-indigo-100 border border-indigo-200 text-indigo-800 rounded-lg font-bold"
-                      >
-                        全選
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedPdfIndexes([])}
-                        className="px-2.5 py-1.5 bg-white hover:bg-slate-100 border border-slate-200 text-slate-600 rounded-lg font-bold"
-                      >
-                        全不選
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="border border-slate-200 rounded-2xl overflow-x-auto">
-                    <table className="w-full text-left text-[11px]">
-                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold">
-                        <tr>
-                          <th className="px-3 py-2.5 w-10 text-center">選取</th>
-                          <th className="px-3 py-2.5">科目代碼</th>
-                          <th className="px-3 py-2.5">用途別 / 項目名稱</th>
-                          <th className="px-3 py-2.5 text-right">單位 × 數量 × 單價</th>
-                          <th className="px-3 py-2.5 text-right">預算數</th>
-                          <th className="px-3 py-2.5 text-center">匯入動作</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {pdfCandidates.map((candidate, idx) => {
-                          const checked = selectedPdfIndexes.includes(idx);
-                          const branchCode = candidate.branchCode || pdfBranchCode.trim() || '08';
-                          const displayCode = `${candidate.fiscalYear}-${branchCode}-${candidate.primaryCode}-${candidate.secondaryCode}-${candidate.budgetCode.split('-').pop()}`;
-                          const exists = existingBudgets.some(
-                            b =>
-                              b.fiscalYear === candidate.fiscalYear &&
-                              b.budgetCode.toLowerCase() === displayCode.toLowerCase()
-                          );
-                          return (
-                            <tr
-                              key={idx}
-                              onClick={() => togglePdfIndex(idx)}
-                              className={`cursor-pointer transition-colors ${checked ? 'bg-indigo-50/40' : 'hover:bg-slate-50'}`}
-                            >
-                              <td className="px-3 py-2.5 text-center">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => {}}
-                                  className="w-4 h-4 accent-indigo-600"
-                                />
-                              </td>
-                              <td className="px-3 py-2.5 font-mono font-bold text-slate-900 whitespace-nowrap">
-                                {displayCode}
-                              </td>
-                              <td className="px-3 py-2.5">
-                                <div className="font-semibold text-slate-900">{candidate.subjectName}</div>
-                                <div className="text-slate-500">
-                                  {candidate.branchName
-                                    ? `${branchCode}${candidate.branchName} · `
-                                    : ''}
-                                  {candidate.secondaryCode}
-                                  {candidate.secondaryName} · {candidate.accountType}
-                                </div>
-                              </td>
-                              <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                                {candidate.unit} × {candidate.quantity.toLocaleString()} ×{' '}
-                                {candidate.unitPrice.toLocaleString()}
-                              </td>
-                              <td className="px-3 py-2.5 text-right font-mono tabular-nums font-bold text-indigo-700">
-                                {candidate.approvedAmount.toLocaleString()}
-                              </td>
-                              <td className="px-3 py-2.5 text-center whitespace-nowrap font-semibold">
-                                {exists ? (
-                                  <span className="text-amber-700">已建置 (覆蓋更新)</span>
-                                ) : (
-                                  <span className="text-emerald-700">新增項目</span>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-
           {mode === 'preset' && (
             <div className="space-y-4">
               <div className="p-4 bg-indigo-50/70 border border-indigo-200 rounded-2xl flex flex-wrap items-center justify-between gap-3">
@@ -1119,17 +808,6 @@ export const BudgetImportModal: React.FC<BudgetImportModalProps> = ({
             >
               取消
             </button>
-            {mode === 'pdf' && (
-              <button
-                type="button"
-                disabled={selectedPdfIndexes.length === 0}
-                onClick={handleConfirmPdfImport}
-                className="inline-flex items-center gap-1.5 px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold disabled:opacity-50"
-              >
-                <FileCheck2 className="w-4 h-4" />
-                <span>匯入勾選之 {selectedPdfIndexes.length} 筆預算</span>
-              </button>
-            )}
             {mode === 'preset' && (
               <button
                 type="button"
