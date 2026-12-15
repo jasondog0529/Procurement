@@ -3227,11 +3227,11 @@ export default function App() {
             driveVerifiedAt: nowIso
           };
         }
+        // 檢核保護：找不到檔案時不清除已完成節點。
+        // 檢核帳號若看不到共用子目錄（權限繼承顯示問題），清單會是空的，
+        // 直接清除會洗掉他人已完成的節點；檔案真的被刪時請手動取消完成。
         return {
           ...node,
-          actualDate: undefined,
-          driveMatchedFileName: undefined,
-          driveMatchedFileUrl: undefined,
           driveVerifiedAt: nowIso
         };
       });
@@ -3344,11 +3344,9 @@ export default function App() {
                 driveVerifiedAt: nowIso
               };
             }
+            // 檢核保護：同單案檢核，找不到檔案不清除已完成節點。
             return {
               ...node,
-              actualDate: undefined,
-              driveMatchedFileName: undefined,
-              driveMatchedFileUrl: undefined,
               driveVerifiedAt: nowIso
             };
           });
