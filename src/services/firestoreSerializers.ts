@@ -303,12 +303,8 @@ export function serializeTeamCaseForFirestore(
     contractEndDate: c.contractEndDate ? clampString(c.contractEndDate, 40) : undefined,
     paymentFrequency:
       c.paymentFrequency && validFreq.includes(c.paymentFrequency) ? c.paymentFrequency : undefined,
-    installments: Array.isArray(c.installments)
-      ? c.installments
-          .filter(isPlainObject)
-          .slice(0, 120)
-          .map((inst) => stripUndefinedDeep(inst))
-      : undefined,
+    // 2026-12-16 治本：分期只存 Payment_Reimbursement，不再內嵌 Case_Master
+    // （內嵌使文件過重，承辦更新時規則求值衝破 1,000 運算式上限）。
     driveRootFolderId: c.driveRootFolderId ? clampString(c.driveRootFolderId, 200) : undefined,
     driveRootFolderUrl: c.driveRootFolderUrl ? clampString(c.driveRootFolderUrl, 1000) : undefined,
     spreadsheetId: c.spreadsheetId ? clampString(c.spreadsheetId, 200) : undefined,
@@ -325,12 +321,7 @@ export function serializeTeamCaseForFirestore(
       typeof c.progressPercentage === 'number' && Number.isFinite(c.progressPercentage)
         ? Math.min(100, Math.max(0, c.progressPercentage))
         : 0,
-    nodes: Array.isArray(c.nodes)
-      ? c.nodes
-          .filter(isPlainObject)
-          .slice(0, 30)
-          .map((n) => stripUndefinedDeep(n))
-      : [],
+    // 2026-12-16 治本：節點只存 Case_Timeline，不再內嵌 Case_Master。
     createdAt: clampString(c.createdAt, 60).trim() || new Date().toISOString().slice(0, 10),
     updatedAt: clampString(c.updatedAt, 60).trim() || new Date().toISOString(),
     tags: Array.isArray(c.tags)
@@ -441,7 +432,6 @@ export function validateSerializedTeamCasePayload(
     'currentStageId',
     'currentStageName',
     'progressPercentage',
-    'nodes',
     'createdAt',
     'updatedAt',
     'createdByUid',
@@ -543,14 +533,6 @@ export function validateSerializedTeamCasePayload(
     errors.push('invalid paymentFrequency');
   }
   if (
-    'installments' in data &&
-    (!Array.isArray(data.installments) ||
-      data.installments.length > 120 ||
-      (data.installments.length > 0 && !isPlainObject(data.installments[0])))
-  ) {
-    errors.push('invalid installments');
-  }
-  if (
     typeof data.currentStageId !== 'string' ||
     ![
       'stage_1_prep',
@@ -576,13 +558,6 @@ export function validateSerializedTeamCasePayload(
     data.progressPercentage > 100
   ) {
     errors.push('invalid progressPercentage');
-  }
-  if (
-    !Array.isArray(data.nodes) ||
-    data.nodes.length > 30 ||
-    (data.nodes.length > 0 && !isPlainObject(data.nodes[0]))
-  ) {
-    errors.push('invalid nodes');
   }
   if (typeof data.createdAt !== 'string' || data.createdAt.length > 60) {
     errors.push('invalid createdAt');
@@ -1198,7 +1173,6 @@ export const TEAM_CASE_ALLOWED_KEYS = [
   'contractStartDate',
   'contractEndDate',
   'paymentFrequency',
-  'installments',
   'driveRootFolderId',
   'driveRootFolderUrl',
   'spreadsheetId',
@@ -1209,7 +1183,6 @@ export const TEAM_CASE_ALLOWED_KEYS = [
   'nextDeadlineDate',
   'daysRemaining',
   'progressPercentage',
-  'nodes',
   'createdAt',
   'updatedAt',
   'tags',
@@ -1339,7 +1312,6 @@ export const BILLING_ONLY_CASE_UPDATE_KEYS = new Set([
   'paymentFrequency',
   'contractStartDate',
   'contractEndDate',
-  'installments',
   'reimbursedAmount',
   'reimbursementRate',
   'updatedAt',
@@ -1351,7 +1323,6 @@ export const CREATE_ONLY_CASE_UPDATE_KEYS = new Set([
   'driveRootFolderUrl',
   'spreadsheetId',
   'spreadsheetUrl',
-  'nodes',
   'updatedAt',
   'serverUpdatedAt'
 ]);
@@ -1508,7 +1479,13 @@ export function buildTeamCaseUpdatePayload(params: {
         payload[key] = deleteField();
       }
     }
+    // 2026-12-16 治本：舊文件內嵌 nodes/installments 一併移除
+    for (const legacyKey of ['nodes', 'installments']) {
+      if (existingKeys.has(legacyKey)) payload[legacyKey] = deleteField();
+    }
     const resultingKeys = new Set<string>(existingKeys);
+    resultingKeys.delete('nodes');
+    resultingKeys.delete('installments');
     for (const key of restrictedUpdateKeys) {
       if (key === 'serverUpdatedAt' || key in serialized) {
         resultingKeys.add(key);
@@ -1575,7 +1552,7 @@ export function buildTeamCaseUpdatePayload(params: {
   const allowedCaseKeySet = new Set<string>(TEAM_CASE_ALLOWED_KEYS);
   for (const oldKey of existingKeys) {
     if (protectedImmutableKeys.has(oldKey)) continue;
-    if (!isAdmin && !allowedCaseKeySet.has(oldKey)) continue;
+    if (!isAdmin && !allowedCaseKeySet.has(oldKey) && oldKey !== 'nodes' && oldKey !== 'installments') continue;
     if (!canChangeAssignee && (oldKey === 'assignedToEmail' || oldKey === 'assignedToName')) {
       continue;
     }
@@ -2377,6 +2354,8 @@ export function stitchCasesFromNormalizedMaps(params: {
     const timelineMap = params.timelineByCaseMap.get(caseId);
     const paymentMap = params.paymentsByCaseMap.get(caseId);
 
+    // 2026-12-16 治本：節點以 Case_Timeline 為準；master.nodes 僅作
+    // 舊文件尚未遷移（timelineMap 為空）時的過渡 fallback，新寫入不再內嵌。
     let stitchedNodes = master.nodes || [];
     if (timelineMap && timelineMap.size > 0) {
       const nodeByCode = new Map<string, TimelineNode>();
@@ -2389,6 +2368,7 @@ export function stitchCasesFromNormalizedMaps(params: {
       });
     }
 
+    // 同上：分期以 Payment_Reimbursement 為準，內嵌僅過渡 fallback。
     let stitchedInstallments = master.installments;
     if (paymentMap && paymentMap.size > 0) {
       stitchedInstallments = Array.from(paymentMap.values()).sort(

@@ -366,6 +366,9 @@ export default function App() {
   const accessTokenRef = useRef<string | null>(accessToken);
   accessTokenRef.current = accessToken;
   const sheetSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 2026-12-16：共用資料庫資料夾中發現的總控 Sheet 快取（以共用根目錄 ID 為鍵），
+  // 避免每次解析都打 Drive API；案件文件帶的舊 spreadsheetId 只作最後 fallback。
+  const discoveredSheetRef = useRef<{ rootId: string; spreadsheetId: string; spreadsheetUrl: string } | null>(null);
   const sheetSyncInFlightRef = useRef<Promise<{ ok: boolean; spreadsheetUrl?: string; error?: string }> | null>(null);
   const prevCaseMutationSeqRef = useRef(localMutationSeq);
   const prevBudgetMutationSeqRef = useRef(localBudgetMutationSeq);
@@ -387,13 +390,6 @@ export default function App() {
 
   const resolveBoundSpreadsheetId = async (activeToken?: string | null): Promise<string | null> => {
     const snap = latestSnapshotRef.current;
-    const directId =
-      extractSpreadsheetIdFromUrl(snap.sheetUrl) ||
-      snap.cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
-      null;
-    if (directId) return directId;
-    if (!activeToken) return null;
-
     const isTeamNonAdmin =
       workspaceAccessRef.current.status === 'authorized' &&
       workspaceAccessRef.current.role !== 'admin';
@@ -401,12 +397,31 @@ export default function App() {
     if (isTeamNonAdmin && !sharedRootId) {
       return null;
     }
-
+    // 2026-12-16 Sheet 綁定分岔修復：優先使用共用資料庫資料夾
+    // （00_系統資料庫與歷程）中發現的總控 Sheet；meta sheetUrl 與案件文件
+    // 帶的 spreadsheetId 可能是舊樹的 ID，只作最後 fallback。
+    if (sharedRootId && discoveredSheetRef.current?.rootId === sharedRootId) {
+      return discoveredSheetRef.current.spreadsheetId;
+    }
+    if (!activeToken) {
+      return (
+        extractSpreadsheetIdFromUrl(snap.sheetUrl) ||
+        snap.cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
+        null
+      );
+    }
     try {
       const discovered = await findSharedProcurementSpreadsheet(activeToken, sharedRootId, {
         requireSharedTeamRoot: isTeamNonAdmin
       });
       if (discovered?.spreadsheetId) {
+        if (sharedRootId) {
+          discoveredSheetRef.current = {
+            rootId: sharedRootId,
+            spreadsheetId: discovered.spreadsheetId,
+            spreadsheetUrl: discovered.spreadsheetUrl
+          };
+        }
         prevMetaSyncRef.current = {
           ...prevMetaSyncRef.current,
           createdSheetUrl: discovered.spreadsheetUrl
@@ -420,7 +435,11 @@ export default function App() {
     } catch (err) {
       console.warn('自動搜尋總控 Google Sheet 失敗:', err);
     }
-    return null;
+    return (
+      extractSpreadsheetIdFromUrl(snap.sheetUrl) ||
+      snap.cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
+      null
+    );
   };
 
   /**
@@ -2412,10 +2431,10 @@ export default function App() {
         const { rootId: existingRootId } = await resolveEffectiveSharedDriveRootId();
         const currentMembers = latestTeamMembersRef.current;
         const discoveredSheetId =
-          extractSpreadsheetIdFromUrl(snapshot.sheetUrl) ||
-          snapshot.cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
           (await findSharedProcurementSpreadsheet(activeToken, existingRootId).catch(() => null))
             ?.spreadsheetId ||
+          extractSpreadsheetIdFromUrl(snapshot.sheetUrl) ||
+          snapshot.cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
           undefined;
 
         const parsedCustomRootId = parseDriveFolderIdInput(options?.customFolderUrlOrId || '');
@@ -2430,7 +2449,7 @@ export default function App() {
         );
         if (
           setupRes.spreadsheetUrl &&
-          !snapshot.sheetUrl &&
+          setupRes.spreadsheetUrl !== snapshot.sheetUrl &&
           workspaceAccessRef.current.permissions.canExportWorkspace
         ) {
           prevMetaSyncRef.current = {
@@ -3017,10 +3036,10 @@ export default function App() {
 
       const { rootId } = await resolveEffectiveSharedDriveRootId();
       const linkedSheetId =
-        extractSpreadsheetIdFromUrl(createdSheetUrl) ||
-        cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
         (await findSharedProcurementSpreadsheet(activeToken, rootId).catch(() => null))
           ?.spreadsheetId ||
+        extractSpreadsheetIdFromUrl(createdSheetUrl) ||
+        cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
         undefined;
 
       try {
@@ -5894,12 +5913,12 @@ export default function App() {
             rootId: undefined
           }));
           const linkedSheetId =
-            extractSpreadsheetIdFromUrl(createdSheetUrl) ||
-            cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
             (liveToken
               ? (await findSharedProcurementSpreadsheet(liveToken, existingRootId).catch(() => null))
                   ?.spreadsheetId
               : undefined) ||
+            extractSpreadsheetIdFromUrl(createdSheetUrl) ||
+            cases.find((c) => c.spreadsheetId)?.spreadsheetId ||
             undefined;
 
           if (!liveToken) {
