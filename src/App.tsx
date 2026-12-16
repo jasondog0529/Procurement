@@ -168,6 +168,7 @@ export default function App() {
     saveCase,
     deleteCase,
     appendCaseHistory,
+    recordBudgetHistory,
     updateCaseBilling,
     updateSingleInstallment,
     unbindBudgetFromCases,
@@ -193,7 +194,7 @@ export default function App() {
     deleteBudgetItem,
     batchDeleteBudgetItems,
     replaceAllBudgets
-  } = useBudgetStore(repository);
+  } = useBudgetStore(repository, recordBudgetHistory);
 
   // 3. 頁籤與詳情檢視狀態
   const [currentTab, setCurrentTab] = useState<NavTab>('kanban');

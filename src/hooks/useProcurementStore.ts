@@ -5,6 +5,7 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import {
+  BudgetItem,
   CaseHistoryEntry,
   FollowOnExpansionInfo,
   PerformancePaymentInstallment,
@@ -103,6 +104,33 @@ export function useProcurementStore(repository: IDataRepository) {
 
   const recordHistory = (entry: CaseHistoryEntry) => {
     setCaseHistory((prev) => [entry, ...prev].slice(0, 1000));
+  };
+
+
+  // 2026-12-16：預算項目增減也寫歷程（Ko 要求 Sheet Case_History 看得到）。
+  // caseNumber/caseName 填預算代碼/科目名稱，Sheet 上一眼可辨。
+  const recordBudgetHistory = (
+    item: BudgetItem,
+    action: CaseHistoryEntry['action'],
+    note: string
+  ) => {
+    const now = new Date();
+    recordHistory({
+      id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      timestamp: now.toISOString(),
+      rocDateTime: `${formatDate(now)} ${now.toTimeString().slice(0, 8)}`,
+      action,
+      fiscalYear: item.fiscalYear || 116,
+      budgetCode: item.budgetCode,
+      caseNumber: item.budgetCode,
+      caseName: item.subjectName,
+      category: item.accountType || '經常門',
+      budgetAmount: (item.approvedAmount || 0) + (item.adjustedAmount || 0),
+      reimbursedAmount: 0,
+      lastStageName: '預算項目',
+      driveCleanupStatus: '-',
+      note: note.slice(0, 1000)
+    });
   };
 
   const updateNode = (caseId: string, nodeCode: string, patch: Partial<TimelineNode>) => {
@@ -623,6 +651,7 @@ export function useProcurementStore(repository: IDataRepository) {
     saveCase,
     deleteCase,
     appendCaseHistory,
+    recordBudgetHistory,
     updateCaseBilling,
     updateSingleInstallment,
     unbindBudgetFromCases,

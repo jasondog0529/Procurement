@@ -4,14 +4,23 @@
  * 封裝各會計年度（115 / 114）預算科目狀態、單筆新增編輯、批次 Upsert 匯入、跨年度結轉及刪除連動，並透過 IDataRepository 自動持久化。
  */
 import { useEffect, useRef, useState } from 'react';
-import { BudgetItem } from '../types/procurement';
+import { BudgetItem, CaseHistoryEntry } from '../types/procurement';
 import {
   IDataRepository,
   markPendingDeletedBudgetIds,
   markPendingDirtyBudgetIds
 } from '../services/repository/DataRepository';
 
-export function useBudgetStore(repository: IDataRepository) {
+export type BudgetHistoryRecorder = (
+  item: BudgetItem,
+  action: CaseHistoryEntry['action'],
+  note: string
+) => void;
+
+const fmtNT = (n: number) => `NT$${Math.round(n || 0).toLocaleString('zh-TW')}`;
+const totalOf = (b: BudgetItem) => (b.approvedAmount || 0) + (b.adjustedAmount || 0);
+
+export function useBudgetStore(repository: IDataRepository, recordBudgetHistory?: BudgetHistoryRecorder) {
   const [budgets, setBudgets] = useState<BudgetItem[]>(() => {
     return repository.loadSnapshotSync().budgets;
   });
@@ -35,6 +44,17 @@ export function useBudgetStore(repository: IDataRepository) {
   };
 
   const saveBudgetItem = (item: BudgetItem) => {
+    const existing = budgets.find((b) => b.id === item.id);
+    if (!existing) {
+      recordBudgetHistory?.(item, 'created',
+        `新增預算項目 ${item.budgetCode} ${item.subjectName} ${fmtNT(totalOf(item))}`);
+    } else if (totalOf(existing) !== totalOf(item)) {
+      recordBudgetHistory?.(item, 'updated',
+        `預算項目 ${item.budgetCode} ${item.subjectName} 金額 ${fmtNT(totalOf(existing))} → ${fmtNT(totalOf(item))}`);
+    } else {
+      recordBudgetHistory?.(item, 'updated',
+        `更新預算項目 ${item.budgetCode} ${item.subjectName} ${fmtNT(totalOf(item))}`);
+    }
     setBudgets((prev) => {
       const exists = prev.some((b) => b.id === item.id);
       if (exists) {
@@ -48,6 +68,14 @@ export function useBudgetStore(repository: IDataRepository) {
   };
 
   const importBudgetItems = (imported: BudgetItem[]) => {
+    if (imported.length > 0) {
+      const added = imported.filter((i) => !budgets.some((b) => b.id === i.id));
+      const updated = imported.filter((i) => budgets.some((b) => b.id === i.id));
+      const total = imported.reduce((sum, i) => sum + totalOf(i), 0);
+      recordBudgetHistory?.(imported[0], added.length > 0 ? 'created' : 'updated',
+        `批次匯入預算項目 ${imported.length} 筆（新增 ${added.length}、更新 ${updated.length}，合計 ${fmtNT(total)}）：` +
+        imported.map((i) => `${i.budgetCode} ${i.subjectName} ${fmtNT(totalOf(i))}`).join('；'));
+    }
     setBudgets((prev) => {
       const map = new Map(prev.map((b) => [b.id, b]));
       imported.forEach((item) => {
@@ -65,12 +93,23 @@ export function useBudgetStore(repository: IDataRepository) {
   };
 
   const deleteBudgetItem = (budgetId: string) => {
+    const target = budgets.find((b) => b.id === budgetId);
+    if (target) {
+      recordBudgetHistory?.(target, 'deleted',
+        `刪除預算項目 ${target.budgetCode} ${target.subjectName} ${fmtNT(totalOf(target))}`);
+    }
     markPendingDeletedBudgetIds([budgetId]);
     setBudgets((prev) => prev.filter((b) => b.id !== budgetId));
     setLocalBudgetMutationSeq((seq) => seq + 1);
   };
 
   const batchDeleteBudgetItems = (budgetIds: string[]) => {
+    const targets = budgets.filter((b) => budgetIds.includes(b.id));
+    if (targets.length > 0) {
+      recordBudgetHistory?.(targets[0], 'deleted',
+        `批次刪除預算項目 ${targets.length} 筆：` +
+        targets.map((t) => `${t.budgetCode} ${t.subjectName} ${fmtNT(totalOf(t))}`).join('；'));
+    }
     const idSet = new Set(budgetIds);
     markPendingDeletedBudgetIds(budgetIds);
     setBudgets((prev) => prev.filter((b) => !idSet.has(b.id)));
