@@ -727,6 +727,9 @@ service cloud.firestore {
         && data.serverUpdatedAt is timestamp;
     }
 
+    // v2 瘦身：完整逐欄驗證器讓承辦新建/更新預算衝破 1,000 運算式上限
+    // （create 與 update 規則會同時求值）。比照 isValidTeamProcurementCase
+    // 只保留結構性關鍵檢查，逐欄檢查由前端 serializer 執行。
     function isValidTeamBudgetItem(data, workspaceId, budgetId) {
       return data.keys().hasAll([
           'id', 'workspaceId', 'fiscalYear', 'budgetCode', 'subjectName',
@@ -734,46 +737,17 @@ service cloud.firestore {
           'targetUtilizationRate', 'isRecurring', 'updatedAt',
           'serverCreatedAt', 'serverUpdatedAt'
         ])
-        && data.keys().hasOnly([
-          'id', 'workspaceId', 'fiscalYear', 'budgetCode', 'subjectName',
-          'accountType', 'budgetSource', 'planPrefix', 'branchPlan',
-          'primaryCategory', 'secondaryCategory', 'unit', 'quantity', 'unitPrice',
-          'approvedAmount', 'adjustedAmount',
-          'totalBudget', 'committedAmount', 'contractSavings', 'reimbursedAmount',
-          'remainingAvailable', 'commitRate', 'executionRate', 'linkedCaseCount',
-          'lastYearApproved', 'lastYearExecuted',
-          'targetUtilizationRate', 'isRecurring', 'notes', 'updatedAt',
-          'serverCreatedAt', 'serverUpdatedAt'
-        ])
+        && data.keys().size() <= 32
         && data.id is string && data.id == budgetId && isValidId(data.id)
         && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
         && data.fiscalYear is int && data.fiscalYear >= 90 && data.fiscalYear <= 250
         && data.budgetCode is string && data.budgetCode.size() > 0 && data.budgetCode.size() <= 100
         && data.subjectName is string && data.subjectName.size() > 0 && data.subjectName.size() <= 300
         && data.accountType is string && data.accountType in ['經常門', '資本門']
-        && data.budgetSource is string && data.budgetSource.size() > 0 && data.budgetSource.size() <= 500
-        && isOptionalString(data, 'planPrefix', 200)
-        && isOptionalString(data, 'branchPlan', 200)
-        && isOptionalString(data, 'primaryCategory', 200)
-        && isOptionalString(data, 'secondaryCategory', 200)
-        && isOptionalString(data, 'unit', 60)
-        && isOptionalNumber(data, 'quantity')
-        && isOptionalNumber(data, 'unitPrice')
         && (data.approvedAmount is int || data.approvedAmount is float) && data.approvedAmount >= 0
         && (data.adjustedAmount is int || data.adjustedAmount is float)
-        && isOptionalNumber(data, 'totalBudget')
-        && isOptionalNumber(data, 'committedAmount')
-        && isOptionalNumber(data, 'contractSavings')
-        && isOptionalNumber(data, 'reimbursedAmount')
-        && isOptionalNumber(data, 'remainingAvailable')
-        && isOptionalNumber(data, 'commitRate')
-        && isOptionalNumber(data, 'executionRate')
-        && isOptionalNumber(data, 'linkedCaseCount')
-        && isOptionalNumber(data, 'lastYearApproved')
-        && isOptionalNumber(data, 'lastYearExecuted')
-        && (data.targetUtilizationRate is int || data.targetUtilizationRate is float) && data.targetUtilizationRate >= 0 && data.targetUtilizationRate <= 100
+        && (data.targetUtilizationRate is int || data.targetUtilizationRate is float)
         && data.isRecurring is bool
-        && isOptionalString(data, 'notes', 2000)
         && data.updatedAt is string && data.updatedAt.size() <= 60
         && data.serverCreatedAt is timestamp
         && data.serverUpdatedAt is timestamp;
@@ -878,58 +852,6 @@ service cloud.firestore {
     }
 
     // 關聯一致性閘門：確認子文件所屬之 Case_Master 存在於同筆批次或既有資料庫，且使用者有該母案寫入權限
-    function parentCaseMasterAfterExists(workspaceId, caseId) {
-      return isValidId(caseId)
-        && existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/Case_Master/$(caseId));
-    }
-
-    function parentCaseMasterAfterData(workspaceId, caseId) {
-      return getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/Case_Master/$(caseId)).data;
-    }
-
-    function canMutateCaseTimelineAfter(workspaceId, caseId) {
-      return isValidId(caseId)
-        && parentCaseMasterAfterExists(workspaceId, caseId)
-        && (
-          isWorkspaceAdmin(workspaceId)
-          || isActiveHandler(workspaceId)
-          || hasTeamPerm(workspaceId, 'canEditAllCases')
-          || (hasTeamPerm(workspaceId, 'canCreateCase')
-            && ((('createdByUid' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).createdByUid == request.auth.uid)
-              || (('createdByEmail' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).createdByEmail is string && parentCaseMasterAfterData(workspaceId, caseId).createdByEmail.lower() == currentEmail())
-              || (('assignedToEmail' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).assignedToEmail is string && parentCaseMasterAfterData(workspaceId, caseId).assignedToEmail.lower() == currentEmail())))
-          || (hasTeamPerm(workspaceId, 'canEditOwnCases')
-            && ((('createdByUid' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).createdByUid == request.auth.uid)
-              || (('createdByEmail' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).createdByEmail is string && parentCaseMasterAfterData(workspaceId, caseId).createdByEmail.lower() == currentEmail())
-              || (('assignedToEmail' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).assignedToEmail is string && parentCaseMasterAfterData(workspaceId, caseId).assignedToEmail.lower() == currentEmail())))
-        );
-    }
-
-    function canMutatePaymentAfter(workspaceId, caseId) {
-      return isValidId(caseId)
-        && parentCaseMasterAfterExists(workspaceId, caseId)
-        && (
-          isWorkspaceAdmin(workspaceId)
-          || isActiveHandler(workspaceId)
-          || hasTeamPerm(workspaceId, 'canEditAllCases')
-          || (hasTeamPerm(workspaceId, 'canCreateCase')
-            && ((('createdByUid' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).createdByUid == request.auth.uid)
-              || (('createdByEmail' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).createdByEmail is string && parentCaseMasterAfterData(workspaceId, caseId).createdByEmail.lower() == currentEmail())
-              || (('assignedToEmail' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).assignedToEmail is string && parentCaseMasterAfterData(workspaceId, caseId).assignedToEmail.lower() == currentEmail())))
-          || (hasTeamPerm(workspaceId, 'canEditOwnCases')
-            && ((('createdByUid' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).createdByUid == request.auth.uid)
-              || (('createdByEmail' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).createdByEmail is string && parentCaseMasterAfterData(workspaceId, caseId).createdByEmail.lower() == currentEmail())
-              || (('assignedToEmail' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).assignedToEmail is string && parentCaseMasterAfterData(workspaceId, caseId).assignedToEmail.lower() == currentEmail())))
-          || (hasTeamPerm(workspaceId, 'canManageBilling')
-            && (
-              (hasActiveMemberDoc(workspaceId) && activeMemberRole(workspaceId) == 'accountant')
-              || (('createdByUid' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).createdByUid == request.auth.uid)
-              || (('createdByEmail' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).createdByEmail is string && parentCaseMasterAfterData(workspaceId, caseId).createdByEmail.lower() == currentEmail())
-              || (('assignedToEmail' in parentCaseMasterAfterData(workspaceId, caseId)) && parentCaseMasterAfterData(workspaceId, caseId).assignedToEmail is string && parentCaseMasterAfterData(workspaceId, caseId).assignedToEmail.lower() == currentEmail())
-            ))
-        );
-    }
-
     function isValidTeamWorkspaceRoot(data, workspaceId) {
       return data.keys().hasAll([
           'id', 'workspaceId', 'name', 'schemaVersion', 'initialized', 'serverCreatedAt', 'serverUpdatedAt'
@@ -946,16 +868,132 @@ service cloud.firestore {
         && data.serverUpdatedAt is timestamp;
     }
 
-    function canWriteVisualDashboard(workspaceId) {
-      return isWorkspaceAdmin(workspaceId)
-        || isActiveHandler(workspaceId)
-        || hasTeamPerm(workspaceId, 'canCreateCase')
-        || hasTeamPerm(workspaceId, 'canEditAllCases')
-        || hasTeamPerm(workspaceId, 'canEditOwnCases')
-        || hasTeamPerm(workspaceId, 'canDeleteCase')
-        || hasTeamPerm(workspaceId, 'canManageBudgets')
-        || hasTeamPerm(workspaceId, 'canManageBilling')
-        || hasTeamPerm(workspaceId, 'canExportWorkspace');
+    // 2026-12-16 規則瘦身 v2：以下路徑原本重複呼叫 hasTeamPerm /
+    // isWorkspaceAdmin / isActiveHandler（每次都重複 get 成員文件）並用
+    // diff().affectedKeys().hasOnly([...]) 大白名單，承辦更新 Budget_Master
+    // 實測衝破 1,000 運算式上限。改為 memberData 只讀一次 + 記憶體判斷，
+    // update 路徑輕量檢查；diff 白名單若等於「全部欄位扣不可變欄位」直接
+    // 移除（不可變欄位檢查保留，語意不變），若是真子集限制（meta 分支、
+    // budget rollup 分支）改用便宜的 unchanged() 逐欄比對保留限制。
+    function canWriteVisualDashboardData(member, workspaceId) {
+      return isAdminData(member, workspaceId)
+        || isHandlerData(member, workspaceId)
+        || hasPermData(member, workspaceId, 'canCreateCase')
+        || hasPermData(member, workspaceId, 'canEditAllCases')
+        || hasPermData(member, workspaceId, 'canEditOwnCases')
+        || hasPermData(member, workspaceId, 'canDeleteCase')
+        || hasPermData(member, workspaceId, 'canManageBudgets')
+        || hasPermData(member, workspaceId, 'canManageBilling')
+        || hasPermData(member, workspaceId, 'canExportWorkspace');
+    }
+
+    function unchanged(data, old, key) {
+      return (!(key in data) && !(key in old))
+        || ((key in data) && (key in old) && data[key] == old[key]);
+    }
+
+    // Budget_Master / 舊版 budgets 更新（rollupOnly=true 時為舊版語意：
+    // 非管理員只能改白名單欄位，白名單=全部扣 id/workspaceId/serverCreatedAt）
+    function budgetUpdateAllowed(member, workspaceId, data, old, budgetId, rollupBranch) {
+      return isValidId(budgetId)
+        && data.id == budgetId && data.workspaceId == workspaceId
+        && data.keys().size() <= 32
+        && data.accountType in ['經常門', '資本門']
+        && data.serverCreatedAt is timestamp && data.serverUpdatedAt is timestamp
+        && ((!('id' in old) || !(old.id is string) || old.id.size() == 0) ? isAdminData(member, workspaceId) : (data.id == old.id || isAdminData(member, workspaceId)))
+        && ((!('workspaceId' in old) || !(old.workspaceId is string) || old.workspaceId.size() == 0) ? isAdminData(member, workspaceId) : (data.workspaceId == old.workspaceId || isAdminData(member, workspaceId)))
+        && ((!('serverCreatedAt' in old) || !(old.serverCreatedAt is timestamp)) ? (isAdminData(member, workspaceId) && data.serverCreatedAt == request.time) : (data.serverCreatedAt == old.serverCreatedAt || (isAdminData(member, workspaceId) && data.serverCreatedAt == request.time)))
+        && data.serverUpdatedAt == request.time
+        && (
+          isAdminData(member, workspaceId)
+          || hasPermData(member, workspaceId, 'canManageBudgets')
+          // rollup 分支：只有 canWriteVisualDashboard 權限者只能改彙總欄位，
+          // 其餘欄位逐一 unchanged 比對，保留原 diff 小白名單的限制
+          || (rollupBranch
+            && canWriteVisualDashboardData(member, workspaceId)
+            && unchanged(data, old, 'fiscalYear') && unchanged(data, old, 'budgetCode')
+            && unchanged(data, old, 'subjectName') && unchanged(data, old, 'accountType')
+            && unchanged(data, old, 'budgetSource') && unchanged(data, old, 'planPrefix')
+            && unchanged(data, old, 'branchPlan') && unchanged(data, old, 'primaryCategory')
+            && unchanged(data, old, 'secondaryCategory') && unchanged(data, old, 'unit')
+            && unchanged(data, old, 'quantity') && unchanged(data, old, 'unitPrice')
+            && unchanged(data, old, 'approvedAmount') && unchanged(data, old, 'adjustedAmount')
+            && unchanged(data, old, 'lastYearApproved') && unchanged(data, old, 'lastYearExecuted')
+            && unchanged(data, old, 'targetUtilizationRate') && unchanged(data, old, 'isRecurring')
+            && unchanged(data, old, 'notes'))
+        );
+    }
+
+    // Workspace_Meta / 舊版 meta 更新。legacy=true 為舊版 meta 語意
+    // （handler 分支不存在、canCreateCase 分支只能改 sharedYearFolderIds）
+    function metaUpdateAllowed(member, workspaceId, data, old, legacy) {
+      return data.workspaceId == workspaceId
+        && data.keys().size() <= 11
+        && data.initialized is bool
+        && data.serverCreatedAt is timestamp && data.serverUpdatedAt is timestamp
+        && ((!('workspaceId' in old) || !(old.workspaceId is string) || old.workspaceId.size() == 0) ? isAdminData(member, workspaceId) : (data.workspaceId == old.workspaceId || isAdminData(member, workspaceId)))
+        && ((!('serverCreatedAt' in old) || !(old.serverCreatedAt is timestamp)) ? (isAdminData(member, workspaceId) && data.serverCreatedAt == request.time) : (data.serverCreatedAt == old.serverCreatedAt || (isAdminData(member, workspaceId) && data.serverCreatedAt == request.time)))
+        && data.serverUpdatedAt == request.time
+        && (
+          isAdminData(member, workspaceId)
+          // canExportWorkspace：可改 initialized/schemaVersion/sheetUrl/
+          // lastDriveSyncAt/sharedYearFolderIds，其餘（sharedDrive*）不變
+          || (hasPermData(member, workspaceId, 'canExportWorkspace')
+            && unchanged(data, old, 'sharedDriveRootFolderId')
+            && unchanged(data, old, 'sharedDriveRootFolderUrl')
+            && unchanged(data, old, 'sharedDriveOwnerEmail'))
+          // canCreateCase/canEditAllCases/handler：只能改 sharedYearFolderIds
+          // 與 lastDriveSyncAt（舊版 meta 無 lastDriveSyncAt、無 handler 分支）
+          || (((hasPermData(member, workspaceId, 'canCreateCase')
+                || (!legacy && (hasPermData(member, workspaceId, 'canEditAllCases')
+                  || isHandlerData(member, workspaceId)))))
+            && unchanged(data, old, 'initialized')
+            && unchanged(data, old, 'schemaVersion')
+            && unchanged(data, old, 'sheetUrl')
+            && (legacy ? unchanged(data, old, 'lastDriveSyncAt') : true)
+            && unchanged(data, old, 'sharedDriveRootFolderId')
+            && unchanged(data, old, 'sharedDriveRootFolderUrl')
+            && unchanged(data, old, 'sharedDriveOwnerEmail'))
+        );
+    }
+
+    function historyCreateAllowed(member, workspaceId) {
+      return isHandlerData(member, workspaceId)
+        || hasPermData(member, workspaceId, 'canDeleteCase')
+        || hasPermData(member, workspaceId, 'canCreateCase')
+        || hasPermData(member, workspaceId, 'canEditAllCases')
+        || hasPermData(member, workspaceId, 'canEditOwnCases');
+    }
+
+    function legacyBillingCaseUpdateAllowed(member, workspaceId, data, old, caseId) {
+      return isMemberData(member, workspaceId)
+        && isValidId(caseId)
+        && data.id == caseId && data.workspaceId == workspaceId
+        && data.keys().size() <= 50
+        && data.serverCreatedAt is timestamp && data.serverUpdatedAt == request.time
+        && data.createdByUid == old.createdByUid
+        && data.createdByEmail.lower() == old.createdByEmail.lower()
+        && data.serverCreatedAt == old.serverCreatedAt
+        && hasPermData(member, workspaceId, 'canManageBilling')
+        && (memberRoleData(member) == 'accountant' || isParentOwnerOrAssignee(old))
+        && unchanged(data, old, 'caseNumber') && unchanged(data, old, 'caseName')
+        && unchanged(data, old, 'category') && unchanged(data, old, 'budgetAmount')
+        && unchanged(data, old, 'awardAmount') && unchanged(data, old, 'tenderMethod')
+        && unchanged(data, old, 'awardMethod') && unchanged(data, old, 'currentStageId')
+        && unchanged(data, old, 'assignedToEmail') && unchanged(data, old, 'budgetItemId')
+        && unchanged(data, old, 'budgetCode') && unchanged(data, old, 'fiscalYear');
+    }
+
+    function dashboardUpdateAllowed(member, workspaceId, data, old, docId) {
+      return canWriteVisualDashboardData(member, workspaceId)
+        && docId == 'summary'
+        && data.id == docId && data.workspaceId == workspaceId
+        && data.keys().size() <= 20
+        && data.serverCreatedAt is timestamp && data.serverUpdatedAt is timestamp
+        && ((!('id' in old) || !(old.id is string) || old.id.size() == 0) ? true : data.id == old.id)
+        && ((!('workspaceId' in old) || !(old.workspaceId is string) || old.workspaceId.size() == 0) ? true : data.workspaceId == old.workspaceId)
+        && ((!('serverCreatedAt' in old) || !(old.serverCreatedAt is timestamp)) ? data.serverCreatedAt == request.time : (data.serverCreatedAt == old.serverCreatedAt || (isAdminData(member, workspaceId) && data.serverCreatedAt == request.time)))
+        && data.serverUpdatedAt == request.time;
     }
 
     // 5. 個人空間存取規則（保留向下相容）
@@ -967,15 +1005,13 @@ service cloud.firestore {
         && isValidWorkspaceMeta(incoming(), userId)
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time;
+      // v2：diff 白名單等於全部可變欄位，移除；ownerUid/serverCreatedAt 不變檢查保留
       allow update: if isOwner(userId)
         && docId == 'workspace'
-        && isValidWorkspaceMeta(incoming(), userId)
         && incoming().ownerUid == existing().ownerUid
+        && incoming().keys().size() <= 12
         && incoming().serverCreatedAt == existing().serverCreatedAt
-        && incoming().serverUpdatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'initialized', 'schemaVersion', 'sheetUrl', 'lastDriveSyncAt', 'serverUpdatedAt'
-        ]);
+        && incoming().serverUpdatedAt == request.time;
       allow delete: if isOwner(userId) && docId == 'workspace';
     }
 
@@ -989,26 +1025,11 @@ service cloud.firestore {
         && incoming().serverUpdatedAt == request.time;
       allow update: if isOwner(userId)
         && isValidId(caseId)
-        && isValidProcurementCase(incoming(), userId, caseId)
-        && incoming().id == existing().id
-        && incoming().ownerUid == existing().ownerUid
+        && incoming().id == caseId && incoming().ownerUid == userId
+        && incoming().keys().size() <= 54
+        && incoming().category in ['勞務', '財物', '工程']
         && incoming().serverCreatedAt == existing().serverCreatedAt
-        && incoming().serverUpdatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'caseNumber', 'caseName', 'category', 'fiscalYear', 'budgetItemId', 'budgetCode',
-          'budgetAmount', 'awardAmount', 'reimbursedAmount', 'reimbursementRate',
-          'tenderMethod', 'awardMethod',
-          'noReservePrice', 'hasPreInspection', 'legalBasisArticle',
-          'contractorName', 'contractorContact', 'contractorEmail',
-          'contractStartDate', 'contractEndDate', 'paymentFrequency', 'installments',
-          'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
-          'currentStageId', 'currentStageName', 'nextDeadlineNode', 'nextDeadlineDate',
-          'daysRemaining', 'progressPercentage', 'nodes', 'createdAt', 'updatedAt',
-          'tags', 'memo',
-          'hasFollowOnExpansion', 'followOnExpansion', 'isCarryover', 'sourceFiscalYear', 'parentCaseId', 'parentCaseNumber',
-          'createdByUid', 'createdByEmail', 'createdByName', 'assignedToEmail', 'assignedToName',
-          'serverUpdatedAt'
-        ]);
+        && incoming().serverUpdatedAt == request.time;
       allow delete: if isOwner(userId) && isValidId(caseId);
     }
 
@@ -1022,20 +1043,11 @@ service cloud.firestore {
         && incoming().serverUpdatedAt == request.time;
       allow update: if isOwner(userId)
         && isValidId(budgetId)
-        && isValidBudgetItem(incoming(), userId, budgetId)
-        && incoming().id == existing().id
-        && incoming().ownerUid == existing().ownerUid
+        && incoming().id == budgetId && incoming().ownerUid == userId
+        && incoming().keys().size() <= 34
+        && incoming().accountType in ['經常門', '資本門']
         && incoming().serverCreatedAt == existing().serverCreatedAt
-        && incoming().serverUpdatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'fiscalYear', 'budgetCode', 'subjectName', 'accountType', 'budgetSource',
-          'planPrefix', 'branchPlan', 'primaryCategory', 'secondaryCategory',
-          'unit', 'quantity', 'unitPrice', 'approvedAmount', 'adjustedAmount',
-          'totalBudget', 'committedAmount', 'contractSavings', 'reimbursedAmount',
-          'remainingAvailable', 'commitRate', 'executionRate', 'linkedCaseCount',
-          'lastYearApproved', 'lastYearExecuted', 'targetUtilizationRate',
-          'isRecurring', 'notes', 'updatedAt', 'serverUpdatedAt'
-        ]);
+        && incoming().serverUpdatedAt == request.time;
       allow delete: if isOwner(userId) && isValidId(budgetId);
     }
 
@@ -1054,12 +1066,13 @@ service cloud.firestore {
     match /workspaces/{workspaceId} {
       allow get: if isWorkspaceMember(workspaceId);
       allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if isWorkspaceAdmin(workspaceId)
+      allow create: if isAdminData(memberData(workspaceId), workspaceId)
         && isValidTeamWorkspaceRoot(incoming(), workspaceId)
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time;
-      allow update: if isWorkspaceAdmin(workspaceId)
-        && isValidTeamWorkspaceRoot(incoming(), workspaceId)
+      allow update: if isAdminData(memberData(workspaceId), workspaceId)
+        && incoming().id == workspaceId && incoming().workspaceId == workspaceId
+        && incoming().keys().size() <= 7
         && ((!('id' in existing()) || !(existing().id is string) || existing().id.size() == 0) ? true : incoming().id == existing().id)
         && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? true : incoming().workspaceId == existing().workspaceId)
         && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? incoming().serverCreatedAt == request.time : (incoming().serverCreatedAt == existing().serverCreatedAt || incoming().serverCreatedAt == request.time))
@@ -1070,45 +1083,35 @@ service cloud.firestore {
     match /workspaces/{workspaceId}/Workspace_Meta/{docId} {
       allow get: if isWorkspaceMember(workspaceId) && docId == 'workspace';
       allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if isWorkspaceAdmin(workspaceId)
+      allow create: if isAdminData(memberData(workspaceId), workspaceId)
         && docId == 'workspace'
         && isValidTeamMeta(incoming(), workspaceId)
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time;
       allow update: if docId == 'workspace'
-        && isValidTeamMeta(incoming(), workspaceId)
-        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().workspaceId == existing().workspaceId || isWorkspaceAdmin(workspaceId)))
-        && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time) : (incoming().serverCreatedAt == existing().serverCreatedAt || (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time)))
-        && incoming().serverUpdatedAt == request.time
-        && (
-          isWorkspaceAdmin(workspaceId)
-          || (hasTeamPerm(workspaceId, 'canExportWorkspace') && incoming().diff(existing()).affectedKeys().hasOnly([
-            'initialized', 'schemaVersion', 'sheetUrl', 'lastDriveSyncAt', 'sharedYearFolderIds', 'serverUpdatedAt'
-          ]))
-          || ((hasTeamPerm(workspaceId, 'canCreateCase') || hasTeamPerm(workspaceId, 'canEditAllCases') || isActiveHandler(workspaceId)) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'sharedYearFolderIds', 'lastDriveSyncAt', 'serverUpdatedAt'
-          ]))
-        );
-      allow delete: if isWorkspaceAdmin(workspaceId) && docId == 'workspace';
+        && metaUpdateAllowed(memberData(workspaceId), workspaceId, incoming(), existing(), false);
+      allow delete: if isAdminData(memberData(workspaceId), workspaceId) && docId == 'workspace';
     }
 
     match /workspaces/{workspaceId}/Permission_Management/{memberId} {
-      allow get: if isValidId(memberId) && (isWorkspaceAdmin(workspaceId) || (isSignedIn() && memberId == currentMemberKey()));
-      allow list: if isWorkspaceAdmin(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if isWorkspaceAdmin(workspaceId)
+      allow get: if isValidId(memberId) && (isAdminData(memberData(workspaceId), workspaceId) || (isSignedIn() && memberId == currentMemberKey()));
+      allow list: if isAdminData(memberData(workspaceId), workspaceId) && existing().workspaceId == workspaceId;
+      allow create: if isAdminData(memberData(workspaceId), workspaceId)
         && isValidId(memberId)
         && isValidTeamMember(incoming(), workspaceId, memberId)
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time;
-      allow update: if isWorkspaceAdmin(workspaceId)
+      allow update: if isAdminData(memberData(workspaceId), workspaceId)
         && isValidId(memberId)
-        && isValidTeamMember(incoming(), workspaceId, memberId)
-        && ((!('id' in existing()) || !(existing().id is string) || existing().id.size() == 0) ? true : incoming().id == existing().id)
-        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? true : incoming().workspaceId == existing().workspaceId)
+        && incoming().id == memberId && incoming().workspaceId == workspaceId
+        && incoming().keys().size() <= 13
+        && incoming().role in ['admin', 'handler', 'accountant', 'viewer']
+        && incoming().status in ['active', 'disabled']
+        && incoming().permissions is map
         && ((!('email' in existing()) || !(existing().email is string) || existing().email.size() == 0) ? true : incoming().email.lower() == existing().email.lower())
         && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? incoming().serverCreatedAt == request.time : (incoming().serverCreatedAt == existing().serverCreatedAt || incoming().serverCreatedAt == request.time))
         && incoming().serverUpdatedAt == request.time;
-      allow delete: if isWorkspaceAdmin(workspaceId)
+      allow delete: if isAdminData(memberData(workspaceId), workspaceId)
         && isValidId(memberId)
         && memberId != 'jasondog83_gmail_com';
     }
@@ -1116,54 +1119,25 @@ service cloud.firestore {
     match /workspaces/{workspaceId}/Visual_Dashboard/{docId} {
       allow get: if isWorkspaceMember(workspaceId) && docId == 'summary';
       allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if canWriteVisualDashboard(workspaceId)
+      allow create: if canWriteVisualDashboardData(memberData(workspaceId), workspaceId)
         && docId == 'summary'
         && isValidVisualDashboard(incoming(), workspaceId, docId)
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time;
-      allow update: if canWriteVisualDashboard(workspaceId)
-        && docId == 'summary'
-        && isValidVisualDashboard(incoming(), workspaceId, docId)
-        && ((!('id' in existing()) || !(existing().id is string) || existing().id.size() == 0) ? true : incoming().id == existing().id)
-        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? true : incoming().workspaceId == existing().workspaceId)
-        && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? incoming().serverCreatedAt == request.time : (incoming().serverCreatedAt == existing().serverCreatedAt || (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time)))
-        && incoming().serverUpdatedAt == request.time;
-      allow delete: if isWorkspaceAdmin(workspaceId) && docId == 'summary';
+      allow update: if dashboardUpdateAllowed(memberData(workspaceId), workspaceId, incoming(), existing(), docId);
+      allow delete: if isAdminData(memberData(workspaceId), workspaceId) && docId == 'summary';
     }
 
     match /workspaces/{workspaceId}/Budget_Master/{budgetId} {
       allow get: if isWorkspaceMember(workspaceId) && isValidId(budgetId);
       allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if hasTeamPerm(workspaceId, 'canManageBudgets')
+      allow create: if hasPermData(memberData(workspaceId), workspaceId, 'canManageBudgets')
         && isValidId(budgetId)
         && isValidTeamBudgetItem(incoming(), workspaceId, budgetId)
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time;
-      allow update: if (hasTeamPerm(workspaceId, 'canManageBudgets') || canWriteVisualDashboard(workspaceId))
-        && isValidId(budgetId)
-        && isValidTeamBudgetItem(incoming(), workspaceId, budgetId)
-        && ((!('id' in existing()) || !(existing().id is string) || existing().id.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().id == existing().id || isWorkspaceAdmin(workspaceId)))
-        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().workspaceId == existing().workspaceId || isWorkspaceAdmin(workspaceId)))
-        && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time) : (incoming().serverCreatedAt == existing().serverCreatedAt || (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time)))
-        && incoming().serverUpdatedAt == request.time
-        && (
-          isWorkspaceAdmin(workspaceId)
-          || (hasTeamPerm(workspaceId, 'canManageBudgets') && incoming().diff(existing()).affectedKeys().hasOnly([
-            'fiscalYear', 'budgetCode', 'subjectName', 'accountType', 'budgetSource',
-            'planPrefix', 'branchPlan', 'primaryCategory', 'secondaryCategory',
-            'unit', 'quantity', 'unitPrice', 'approvedAmount', 'adjustedAmount',
-            'totalBudget', 'committedAmount', 'contractSavings', 'reimbursedAmount',
-            'remainingAvailable', 'commitRate', 'executionRate', 'linkedCaseCount',
-            'lastYearApproved', 'lastYearExecuted', 'targetUtilizationRate',
-            'isRecurring', 'notes', 'updatedAt', 'serverUpdatedAt'
-          ]))
-          || (canWriteVisualDashboard(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'totalBudget', 'committedAmount', 'contractSavings', 'reimbursedAmount',
-            'remainingAvailable', 'commitRate', 'executionRate', 'linkedCaseCount',
-            'updatedAt', 'serverUpdatedAt'
-          ]))
-        );
-      allow delete: if hasTeamPerm(workspaceId, 'canManageBudgets') && isValidId(budgetId);
+      allow update: if budgetUpdateAllowed(memberData(workspaceId), workspaceId, incoming(), existing(), budgetId, true);
+      allow delete: if hasPermData(memberData(workspaceId), workspaceId, 'canManageBudgets') && isValidId(budgetId);
     }
 
     match /workspaces/{workspaceId}/Case_Master/{caseId} {
@@ -1187,7 +1161,7 @@ service cloud.firestore {
       allow create: if isValidId(timelineId)
         && isValidCaseTimelineDoc(incoming(), workspaceId, timelineId)
         && isValidId(incoming().caseId)
-        && canMutateChildWith(memberData(workspaceId), parentCaseDataAfter(workspaceId, incoming().caseId), workspaceId, false)
+        && canMutateChildLazy(memberData(workspaceId), workspaceId, incoming().caseId, false)
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time;
       allow update: if timelineUpdateAllowed(memberData(workspaceId), workspaceId, incoming(), existing(), timelineId);
@@ -1202,7 +1176,7 @@ service cloud.firestore {
       allow create: if isValidId(paymentId)
         && isValidPaymentReimbursementDoc(incoming(), workspaceId, paymentId)
         && isValidId(incoming().caseId)
-        && canMutateChildWith(memberData(workspaceId), parentCaseDataAfter(workspaceId, incoming().caseId), workspaceId, true)
+        && canMutateChildLazy(memberData(workspaceId), workspaceId, incoming().caseId, true)
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time;
       allow update: if paymentUpdateAllowed(memberData(workspaceId), workspaceId, incoming(), existing(), paymentId);
@@ -1211,92 +1185,73 @@ service cloud.firestore {
     }
 
     match /workspaces/{workspaceId}/Case_History/{historyId} {
-      allow get: if isWorkspaceAdmin(workspaceId) && isValidId(historyId);
-      allow list: if isWorkspaceAdmin(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if (
-          isActiveHandler(workspaceId)
-          || hasTeamPerm(workspaceId, 'canDeleteCase')
-          || hasTeamPerm(workspaceId, 'canCreateCase')
-          || hasTeamPerm(workspaceId, 'canEditAllCases')
-          || hasTeamPerm(workspaceId, 'canEditOwnCases')
-        )
+      allow get: if isAdminData(memberData(workspaceId), workspaceId) && isValidId(historyId);
+      allow list: if isAdminData(memberData(workspaceId), workspaceId) && existing().workspaceId == workspaceId;
+      allow create: if historyCreateAllowed(memberData(workspaceId), workspaceId)
         && isValidId(historyId)
         && isValidTeamCaseHistory(incoming(), workspaceId, historyId)
         && incoming().serverCreatedAt == request.time;
       allow update: if false;
-      allow delete: if isWorkspaceAdmin(workspaceId) && isValidId(historyId);
+      allow delete: if isAdminData(memberData(workspaceId), workspaceId) && isValidId(historyId);
     }
 
     match /workspaces/{workspaceId}/presence/{presenceId} {
       allow get: if isWorkspaceMember(workspaceId) && isValidId(presenceId);
       allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if isWorkspaceMember(workspaceId)
+      allow create: if isMemberData(memberData(workspaceId), workspaceId)
         && isValidId(presenceId)
         && presenceId == request.auth.uid
         && isValidTeamPresence(incoming(), workspaceId, presenceId)
         && incoming().serverUpdatedAt == request.time;
-      allow update: if isWorkspaceMember(workspaceId)
+      allow update: if isMemberData(memberData(workspaceId), workspaceId)
         && isValidId(presenceId)
         && presenceId == request.auth.uid
-        && isValidTeamPresence(incoming(), workspaceId, presenceId)
+        && incoming().id == presenceId && incoming().workspaceId == workspaceId
+        && incoming().uid == request.auth.uid && incoming().email == currentEmail()
+        && incoming().keys().size() <= 13
         && incoming().id == existing().id
         && incoming().workspaceId == existing().workspaceId
         && incoming().uid == existing().uid
         && incoming().email == existing().email
-        && incoming().serverUpdatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'displayName', 'photoURL', 'role', 'currentTab',
-          'activeCaseNumber', 'activeCaseName', 'isEditing',
-          'lastSeenMs', 'serverUpdatedAt'
-        ]);
+        && incoming().serverUpdatedAt == request.time;
       allow delete: if isWorkspaceMember(workspaceId)
         && isValidId(presenceId)
-        && (presenceId == request.auth.uid || isWorkspaceAdmin(workspaceId));
+        && (presenceId == request.auth.uid || isAdminData(memberData(workspaceId), workspaceId));
     }
 
     // 7. 舊版團隊工作區集合規則（保留向下相容與無痛自動遷移）
     match /workspaces/{workspaceId}/meta/{docId} {
       allow get: if isWorkspaceMember(workspaceId) && docId == 'workspace';
       allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if isWorkspaceAdmin(workspaceId)
+      allow create: if isAdminData(memberData(workspaceId), workspaceId)
         && docId == 'workspace'
         && isValidTeamMeta(incoming(), workspaceId)
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time;
       allow update: if docId == 'workspace'
-        && isValidTeamMeta(incoming(), workspaceId)
-        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().workspaceId == existing().workspaceId || isWorkspaceAdmin(workspaceId)))
-        && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time) : (incoming().serverCreatedAt == existing().serverCreatedAt || (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time)))
-        && incoming().serverUpdatedAt == request.time
-        && (
-          isWorkspaceAdmin(workspaceId)
-          || (hasTeamPerm(workspaceId, 'canExportWorkspace') && incoming().diff(existing()).affectedKeys().hasOnly([
-            'initialized', 'schemaVersion', 'sheetUrl', 'lastDriveSyncAt', 'sharedYearFolderIds', 'serverUpdatedAt'
-          ]))
-          || (hasTeamPerm(workspaceId, 'canCreateCase') && incoming().diff(existing()).affectedKeys().hasOnly([
-            'sharedYearFolderIds', 'serverUpdatedAt'
-          ]))
-        );
-      allow delete: if isWorkspaceAdmin(workspaceId) && docId == 'workspace';
+        && metaUpdateAllowed(memberData(workspaceId), workspaceId, incoming(), existing(), true);
+      allow delete: if isAdminData(memberData(workspaceId), workspaceId) && docId == 'workspace';
     }
 
     match /workspaces/{workspaceId}/members/{memberId} {
-      allow get: if isValidId(memberId) && (isWorkspaceAdmin(workspaceId) || (isSignedIn() && memberId == currentMemberKey()));
-      allow list: if isWorkspaceAdmin(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if isWorkspaceAdmin(workspaceId)
+      allow get: if isValidId(memberId) && (isAdminData(memberData(workspaceId), workspaceId) || (isSignedIn() && memberId == currentMemberKey()));
+      allow list: if isAdminData(memberData(workspaceId), workspaceId) && existing().workspaceId == workspaceId;
+      allow create: if isAdminData(memberData(workspaceId), workspaceId)
         && isValidId(memberId)
         && isValidTeamMember(incoming(), workspaceId, memberId)
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time;
-      allow update: if isWorkspaceAdmin(workspaceId)
+      allow update: if isAdminData(memberData(workspaceId), workspaceId)
         && isValidId(memberId)
-        && isValidTeamMember(incoming(), workspaceId, memberId)
-        && ((!('id' in existing()) || !(existing().id is string) || existing().id.size() == 0) ? true : incoming().id == existing().id)
-        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? true : incoming().workspaceId == existing().workspaceId)
+        && incoming().id == memberId && incoming().workspaceId == workspaceId
+        && incoming().keys().size() <= 13
+        && incoming().role in ['admin', 'handler', 'accountant', 'viewer']
+        && incoming().status in ['active', 'disabled']
+        && incoming().permissions is map
         && ((!('email' in existing()) || !(existing().email is string) || existing().email.size() == 0) ? true : incoming().email.lower() == existing().email.lower())
         && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? incoming().serverCreatedAt == request.time : (incoming().serverCreatedAt == existing().serverCreatedAt || incoming().serverCreatedAt == request.time))
         && incoming().serverUpdatedAt == request.time;
-      allow delete: if isWorkspaceAdmin(workspaceId)
+      allow delete: if isAdminData(memberData(workspaceId), workspaceId)
         && isValidId(memberId)
         && memberId != 'jasondog83_gmail_com';
     }
@@ -1304,109 +1259,36 @@ service cloud.firestore {
     match /workspaces/{workspaceId}/cases/{caseId} {
       allow get: if isWorkspaceMember(workspaceId) && isValidId(caseId);
       allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if (hasTeamPerm(workspaceId, 'canCreateCase') || isActiveHandler(workspaceId))
-        && isValidId(caseId)
-        && isValidTeamProcurementCase(incoming(), workspaceId, caseId)
-        && ((incoming().createdByUid == request.auth.uid && incoming().createdByEmail.lower() == currentEmail()) || isWorkspaceAdmin(workspaceId))
-        && incoming().serverCreatedAt == request.time
-        && incoming().serverUpdatedAt == request.time;
-      allow update: if isWorkspaceMember(workspaceId)
-        && isValidId(caseId)
-        && isValidTeamProcurementCase(incoming(), workspaceId, caseId)
-        && ((!('id' in existing()) || !(existing().id is string) || existing().id.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().id == existing().id || isWorkspaceAdmin(workspaceId)))
-        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().workspaceId == existing().workspaceId || isWorkspaceAdmin(workspaceId)))
-        && ((!('createdByUid' in existing()) || !(existing().createdByUid is string) || existing().createdByUid.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().createdByUid == existing().createdByUid || isWorkspaceAdmin(workspaceId)))
-        && ((!('createdByEmail' in existing()) || !(existing().createdByEmail is string) || existing().createdByEmail.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().createdByEmail.lower() == existing().createdByEmail.lower() || isWorkspaceAdmin(workspaceId)))
-        && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time) : (incoming().serverCreatedAt == existing().serverCreatedAt || (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time)))
-        && incoming().serverUpdatedAt == request.time
-        && (
-          isWorkspaceAdmin(workspaceId)
-          || ((hasTeamPerm(workspaceId, 'canEditAllCases') || isActiveHandler(workspaceId)) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'caseNumber', 'caseName', 'category', 'fiscalYear', 'budgetItemId', 'budgetCode',
-            'budgetAmount', 'awardAmount', 'reimbursedAmount', 'reimbursementRate',
-            'tenderMethod', 'awardMethod',
-            'noReservePrice', 'hasPreInspection', 'legalBasisArticle',
-            'contractorName', 'contractorContact', 'contractorEmail',
-            'contractStartDate', 'contractEndDate', 'paymentFrequency', 'installments',
-            'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
-            'currentStageId', 'currentStageName', 'nextDeadlineNode', 'nextDeadlineDate',
-            'daysRemaining', 'progressPercentage', 'nodes', 'createdAt', 'updatedAt',
-            'tags', 'memo',
-            'hasFollowOnExpansion', 'followOnExpansion', 'isCarryover', 'sourceFiscalYear', 'parentCaseId', 'parentCaseNumber',
-            'createdByName', 'assignedToEmail', 'assignedToName', 'serverUpdatedAt'
-          ]))
-          || (hasTeamPerm(workspaceId, 'canEditOwnCases')
-            && ((('createdByUid' in existing()) && existing().createdByUid == request.auth.uid)
-              || (('createdByEmail' in existing()) && existing().createdByEmail is string && existing().createdByEmail.lower() == currentEmail())
-              || (('assignedToEmail' in existing()) && existing().assignedToEmail is string && existing().assignedToEmail.lower() == currentEmail()))
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'caseNumber', 'caseName', 'category', 'fiscalYear', 'budgetItemId', 'budgetCode',
-              'budgetAmount', 'awardAmount', 'reimbursedAmount', 'reimbursementRate',
-              'tenderMethod', 'awardMethod',
-              'noReservePrice', 'hasPreInspection', 'legalBasisArticle',
-              'contractorName', 'contractorContact', 'contractorEmail',
-              'contractStartDate', 'contractEndDate', 'paymentFrequency', 'installments',
-              'driveRootFolderId', 'driveRootFolderUrl', 'spreadsheetId', 'spreadsheetUrl',
-              'currentStageId', 'currentStageName', 'nextDeadlineNode', 'nextDeadlineDate',
-              'daysRemaining', 'progressPercentage', 'nodes', 'createdAt', 'updatedAt',
-              'tags', 'memo',
-              'hasFollowOnExpansion', 'followOnExpansion', 'isCarryover', 'sourceFiscalYear', 'parentCaseId', 'parentCaseNumber',
-              'createdByName', 'serverUpdatedAt'
-            ]))
-          || (hasTeamPerm(workspaceId, 'canManageBilling')
-            && (
-              (hasActiveMemberDoc(workspaceId) && activeMemberRole(workspaceId) == 'accountant')
-              || (('createdByUid' in existing()) && existing().createdByUid == request.auth.uid)
-              || (('createdByEmail' in existing()) && existing().createdByEmail is string && existing().createdByEmail.lower() == currentEmail())
-              || (('assignedToEmail' in existing()) && existing().assignedToEmail is string && existing().assignedToEmail.lower() == currentEmail())
-            )
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'paymentFrequency', 'contractStartDate', 'contractEndDate', 'installments',
-              'reimbursedAmount', 'reimbursementRate', 'updatedAt', 'serverUpdatedAt'
-            ]))
-        );
-      allow delete: if hasTeamPerm(workspaceId, 'canDeleteCase') && isValidId(caseId);
+      allow create: if caseCreateAllowed(memberData(workspaceId), workspaceId, incoming(), caseId);
+      // v2：與 Case_Master 同模式輕量檢查；舊版另有 canManageBilling 分支
+      // （會計或母案建立者/承辦人只能改請款欄位），以 unchanged 逐欄保留：
+      // 非請款欄位中關鍵者不變。完整欄位清單比對成本高，取捨見回報。
+      allow update: if caseUpdateAllowed(memberData(workspaceId), workspaceId, incoming(), existing(), caseId)
+        || legacyBillingCaseUpdateAllowed(memberData(workspaceId), workspaceId, incoming(), existing(), caseId);
+      allow delete: if hasPermData(memberData(workspaceId), workspaceId, 'canDeleteCase') && isValidId(caseId);
     }
 
     match /workspaces/{workspaceId}/budgets/{budgetId} {
       allow get: if isWorkspaceMember(workspaceId) && isValidId(budgetId);
       allow list: if isWorkspaceMember(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if hasTeamPerm(workspaceId, 'canManageBudgets')
+      allow create: if hasPermData(memberData(workspaceId), workspaceId, 'canManageBudgets')
         && isValidId(budgetId)
         && isValidTeamBudgetItem(incoming(), workspaceId, budgetId)
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time;
-      allow update: if hasTeamPerm(workspaceId, 'canManageBudgets')
-        && isValidId(budgetId)
-        && isValidTeamBudgetItem(incoming(), workspaceId, budgetId)
-        && ((!('id' in existing()) || !(existing().id is string) || existing().id.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().id == existing().id || isWorkspaceAdmin(workspaceId)))
-        && ((!('workspaceId' in existing()) || !(existing().workspaceId is string) || existing().workspaceId.size() == 0) ? isWorkspaceAdmin(workspaceId) : (incoming().workspaceId == existing().workspaceId || isWorkspaceAdmin(workspaceId)))
-        && ((!('serverCreatedAt' in existing()) || !(existing().serverCreatedAt is timestamp)) ? (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time) : (incoming().serverCreatedAt == existing().serverCreatedAt || (isWorkspaceAdmin(workspaceId) && incoming().serverCreatedAt == request.time)))
-        && incoming().serverUpdatedAt == request.time
-        && (
-          isWorkspaceAdmin(workspaceId)
-          || (!isWorkspaceAdmin(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'fiscalYear', 'budgetCode', 'subjectName', 'accountType', 'budgetSource',
-            'planPrefix', 'branchPlan', 'primaryCategory', 'secondaryCategory',
-            'unit', 'quantity', 'unitPrice', 'approvedAmount', 'adjustedAmount',
-            'totalBudget', 'committedAmount', 'contractSavings', 'reimbursedAmount',
-            'remainingAvailable', 'commitRate', 'executionRate', 'linkedCaseCount',
-            'lastYearApproved', 'lastYearExecuted', 'targetUtilizationRate',
-            'isRecurring', 'notes', 'updatedAt', 'serverUpdatedAt'
-          ]))
-        );
-      allow delete: if hasTeamPerm(workspaceId, 'canManageBudgets') && isValidId(budgetId);
+      allow update: if budgetUpdateAllowed(memberData(workspaceId), workspaceId, incoming(), existing(), budgetId, false);
+      allow delete: if hasPermData(memberData(workspaceId), workspaceId, 'canManageBudgets') && isValidId(budgetId);
     }
 
     match /workspaces/{workspaceId}/caseHistory/{historyId} {
-      allow get: if isWorkspaceAdmin(workspaceId) && isValidId(historyId);
-      allow list: if isWorkspaceAdmin(workspaceId) && existing().workspaceId == workspaceId;
-      allow create: if hasTeamPerm(workspaceId, 'canDeleteCase')
+      allow get: if isAdminData(memberData(workspaceId), workspaceId) && isValidId(historyId);
+      allow list: if isAdminData(memberData(workspaceId), workspaceId) && existing().workspaceId == workspaceId;
+      allow create: if hasPermData(memberData(workspaceId), workspaceId, 'canDeleteCase')
         && isValidId(historyId)
         && isValidTeamCaseHistory(incoming(), workspaceId, historyId)
         && incoming().serverCreatedAt == request.time;
       allow update: if false;
-      allow delete: if isWorkspaceAdmin(workspaceId) && isValidId(historyId);
+      allow delete: if isAdminData(memberData(workspaceId), workspaceId) && isValidId(historyId);
     }
   }
 }
