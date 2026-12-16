@@ -70,7 +70,63 @@ export function useProcurementStore(repository: IDataRepository) {
     return snapshot.cases;
   };
 
+
+  // 2026-12-16：Case_History 可讀性。過去只有刪除案件會寫歷程，
+  // 節點啟停／完成、階段推進、金額與承辦人變更都沒記錄，Sheet 上
+  // 看不出改了什麼。以下 helper 統一組歷程，note 寫人類可讀明細
+  // （規則白名單已含 note、上限 1000 字，不需改規則）。
+  const buildHistoryEntry = (
+    c: ProcurementCase,
+    action: CaseHistoryEntry['action'],
+    note: string
+  ): CaseHistoryEntry => {
+    const now = new Date();
+    return {
+      id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      timestamp: now.toISOString(),
+      rocDateTime: `${formatDate(now)} ${now.toTimeString().slice(0, 8)}`,
+      action,
+      fiscalYear: c.fiscalYear || 116,
+      budgetCode: c.budgetCode || '未綁定',
+      caseNumber: c.caseNumber,
+      caseName: c.caseName,
+      category: c.category,
+      budgetAmount: c.budgetAmount,
+      awardAmount: c.awardAmount,
+      reimbursedAmount: c.reimbursedAmount || 0,
+      lastStageName: c.currentStageName,
+      contractorName: c.contractorName,
+      driveCleanupStatus: '-',
+      note: note.slice(0, 1000)
+    };
+  };
+
+  const recordHistory = (entry: CaseHistoryEntry) => {
+    setCaseHistory((prev) => [entry, ...prev].slice(0, 1000));
+  };
+
   const updateNode = (caseId: string, nodeCode: string, patch: Partial<TimelineNode>) => {
+    const target = cases.find((c) => c.id === caseId);
+    const node = target?.nodes.find((n) => n.code === nodeCode);
+    if (target && node) {
+      const changes: string[] = [];
+      if (patch.isEnabled !== undefined && patch.isEnabled !== node.isEnabled) {
+        changes.push(`節點 ${node.code} ${node.name} ${patch.isEnabled ? '啟用' : '停用（略過）'}`);
+      }
+      if (patch.actualDate !== undefined && patch.actualDate !== node.actualDate) {
+        changes.push(
+          patch.actualDate
+            ? `節點 ${node.code} ${node.name} 完成（完成日 ${patch.actualDate}）`
+            : `節點 ${node.code} ${node.name} 取消完成`
+        );
+      }
+      if (patch.targetDate !== undefined && patch.targetDate !== node.targetDate) {
+        changes.push(`節點 ${node.code} ${node.name} 預定日期 ${node.targetDate} → ${patch.targetDate}`);
+      }
+      if (changes.length > 0) {
+        recordHistory(buildHistoryEntry(target, 'updated', changes.join('；')));
+      }
+    }
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== caseId) return c;
@@ -150,12 +206,59 @@ export function useProcurementStore(repository: IDataRepository) {
         });
       })
     );
+    const stageTarget = cases.find((c) => c.id === caseId);
+    if (stageTarget) {
+      recordHistory(
+        buildHistoryEntry(
+          stageTarget,
+          'updated',
+          `階段${direction === 'backward' ? '退回' : '推進'}：${stageTarget.currentStageName} → ${targetStageDef.name}` +
+            (transitionNote ? `（${transitionNote}）` : '')
+        )
+      );
+    }
     bumpLocalMutation([caseId]);
 
     return targetStageDef;
   };
 
   const saveCase = (newOrUpdatedCase: ProcurementCase) => {
+    const existingCase = cases.find((c) => c.id === newOrUpdatedCase.id);
+    if (!existingCase) {
+      recordHistory(
+        buildHistoryEntry(
+          newOrUpdatedCase,
+          'created',
+          `新建採購案，預算 NT$ ${newOrUpdatedCase.budgetAmount.toLocaleString()}` +
+            (newOrUpdatedCase.assignedToName
+              ? `，承辦人 ${newOrUpdatedCase.assignedToName}`
+              : '')
+        )
+      );
+    } else {
+      const changes: string[] = [];
+      if (existingCase.budgetAmount !== newOrUpdatedCase.budgetAmount) {
+        changes.push(
+          `預算金額 NT$ ${existingCase.budgetAmount.toLocaleString()} → NT$ ${newOrUpdatedCase.budgetAmount.toLocaleString()}`
+        );
+      }
+      if ((existingCase.awardAmount || 0) !== (newOrUpdatedCase.awardAmount || 0)) {
+        changes.push(
+          `決標金額 NT$ ${(existingCase.awardAmount || 0).toLocaleString()} → NT$ ${(newOrUpdatedCase.awardAmount || 0).toLocaleString()}`
+        );
+      }
+      if ((existingCase.assignedToEmail || '') !== (newOrUpdatedCase.assignedToEmail || '')) {
+        changes.push(
+          `承辦人 ${existingCase.assignedToName || existingCase.assignedToEmail || '未指派'} → ${newOrUpdatedCase.assignedToName || newOrUpdatedCase.assignedToEmail || '未指派'}`
+        );
+      }
+      if (existingCase.caseName !== newOrUpdatedCase.caseName) {
+        changes.push(`案名「${existingCase.caseName}」→「${newOrUpdatedCase.caseName}」`);
+      }
+      if (changes.length > 0) {
+        recordHistory(buildHistoryEntry(newOrUpdatedCase, 'updated', changes.join('；')));
+      }
+    }
     setCases((prev) => {
       const exists = prev.some((c) => c.id === newOrUpdatedCase.id);
       if (exists) {
@@ -313,6 +416,16 @@ export function useProcurementStore(repository: IDataRepository) {
       ? assignedToName?.trim() || normalizedEmail.split('@')[0]
       : undefined;
 
+    const assigneeTarget = cases.find((c) => c.id === caseId);
+    if (assigneeTarget && (assigneeTarget.assignedToEmail || '') !== (normalizedEmail || '')) {
+      recordHistory(
+        buildHistoryEntry(
+          assigneeTarget,
+          'updated',
+          `承辦人 ${assigneeTarget.assignedToName || assigneeTarget.assignedToEmail || '未指派'} → ${resolvedName || normalizedEmail || '未指派'}`
+        )
+      );
+    }
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== caseId) return c;

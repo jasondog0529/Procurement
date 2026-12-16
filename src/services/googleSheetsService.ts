@@ -144,22 +144,24 @@ export function buildVisualDashboardValues(): (string | number)[][] {
   ];
 }
 
+// 2026-12-16：欄位重排，變更明細（note）放前面，一眼看出改了什麼。
+// 整表匯出為覆寫寫入，新順序直接生效；刪除歷程 append 前會先重寫表頭。
 const CASE_HISTORY_HEADERS = [
   '異動時間',
-  '作業類型',
-  '會計年度',
-  '預算科目代碼',
   '採購案號',
   '採購名稱',
+  '作業類型',
+  '變更明細',
+  '操作人員',
+  '所在階段',
+  '預算科目代碼',
+  '會計年度',
   '採購類別',
   '預算金額(NTD)',
   '決標金額(NTD)',
   '已核銷金額(NTD)',
-  '刪除前階段',
   '得標廠商',
-  'Google Drive 清理狀態',
-  '操作人員',
-  '異動說明備註'
+  'Google Drive 清理狀態'
 ];
 
 function asSheetPlainText(value?: string): string {
@@ -200,20 +202,20 @@ function formatCaseHistoryRow(entry: CaseHistoryEntry): (string | number)[] {
   const rawBudgetCode = entry.budgetCode || '未綁定';
   return [
     entry.rocDateTime,
-    actionLabel,
-    entry.fiscalYear || 115,
-    rawBudgetCode === '未綁定' ? '未綁定' : asSheetPlainText(rawBudgetCode),
     asSheetPlainText(entry.caseNumber),
     entry.caseName,
+    actionLabel,
+    entry.note || actionLabel,
+    entry.operatorEmail || '本機承辦人',
+    entry.lastStageName,
+    rawBudgetCode === '未綁定' ? '未綁定' : asSheetPlainText(rawBudgetCode),
+    entry.fiscalYear || 115,
     entry.category,
     entry.budgetAmount,
     entry.awardAmount ?? '未決標',
     entry.reimbursedAmount,
-    entry.lastStageName,
     entry.contractorName || '未確定',
-    entry.driveCleanupStatus,
-    entry.operatorEmail || '本機承辦人',
-    entry.note || ''
+    entry.driveCleanupStatus
   ];
 }
 
@@ -982,6 +984,24 @@ export async function recordCaseDeletionInSheet(
         })
       }
     );
+  }
+
+  // 2-B. 既有頁籤表頭可能是舊欄位順序，先重寫表頭再 append，
+  // 避免新列欄位與表頭對不齊（舊列於下次整表同步覆寫時一併校正）。
+  if (hasHistoryTab) {
+    await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/Case_History!A1:O1?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          values: [CASE_HISTORY_HEADERS]
+        })
+      }
+    ).catch(() => undefined);
   }
 
   // 3. 追加寫入本筆刪除歷程至 Case_History

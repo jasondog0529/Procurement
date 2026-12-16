@@ -3888,7 +3888,7 @@ export default function App() {
             contractorName: targetCase.contractorName,
             driveCleanupStatus,
             operatorEmail: user?.email || undefined,
-            note: `原預算 NT$ ${targetCase.budgetAmount.toLocaleString()} / 已核銷 ${billingStats.reimbursementRate}%`
+            note: `刪除採購案（原階段 ${targetCase.currentStageName}，原預算 NT$ ${targetCase.budgetAmount.toLocaleString()}，已核銷 ${billingStats.reimbursementRate}%）`
           };
 
           // 3. 若已登入 Google 且有總控試算表，寫入 Case_History 並標記 Case_Master
