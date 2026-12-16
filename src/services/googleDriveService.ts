@@ -5308,3 +5308,288 @@ export async function recoverPersonalDriveCases(
 }
 
 
+
+// ─── 共用樹封存備份（每月備份／解除共用前備份／共用名單警示）───
+// 原則：只在管理人手動觸發或開啟權限管理頁時執行，不背景輪詢。
+// 複製品建立在管理人 My Drive，擁有者為管理人，承辦離職/誤刪可救回。
+
+export const ARCHIVE_ROOT_FOLDER_NAME = '📁 採購管理封存';
+
+export interface SharedTreeNode {
+  id: string;
+  name: string;
+  mimeType: string;
+  isFolder: boolean;
+  ownerEmail: string;
+  /** 相對共用根目錄的路徑（含自身名稱，以 / 分隔） */
+  path: string;
+  parentId: string;
+}
+
+export interface SharedTreeScan {
+  nodes: SharedTreeNode[];
+  folderCount: number;
+  fileCount: number;
+  /** 掃描用掉的 Drive API 呼叫數（每資料夾 1 次 list） */
+  apiCalls: number;
+}
+
+async function listAllChildren(
+  parentId: string,
+  accessToken: string
+): Promise<Array<{ id: string; name: string; mimeType: string; ownerEmail: string }>> {
+  const items: Array<{ id: string; name: string; mimeType: string; ownerEmail: string }> = [];
+  let pageToken = '';
+  do {
+    const q = `'${parentId}' in parents and trashed = false`;
+    const url =
+      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}` +
+      `&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true` +
+      `&fields=nextPageToken,files(id,name,mimeType,owners(emailAddress))` +
+      (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw buildDriveApiError(res.status, '掃描共用目錄失敗', err.error?.message || res.statusText);
+    }
+    const data = await res.json();
+    for (const f of data.files || []) {
+      items.push({
+        id: f.id,
+        name: f.name || '(未命名)',
+        mimeType: f.mimeType || '',
+        ownerEmail: normalizeEmail(f.owners?.[0]?.emailAddress)
+      });
+    }
+    pageToken = data.nextPageToken || '';
+  } while (pageToken);
+  return items;
+}
+
+/** BFS 掃描共用樹（每資料夾 1 次 list API）。 */
+export async function scanSharedTree(
+  accessToken: string,
+  rootFolderId: string
+): Promise<SharedTreeScan> {
+  if (!accessToken) throw new Error('缺少 Google 授權憑證');
+  const nodes: SharedTreeNode[] = [];
+  let apiCalls = 0;
+  const queue: Array<{ id: string; path: string }> = [{ id: rootFolderId, path: '' }];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const children = await listAllChildren(current.id, accessToken);
+    apiCalls += 1;
+    for (const child of children) {
+      const isFolder = child.mimeType === 'application/vnd.google-apps.folder';
+      const path = current.path ? `${current.path}/${child.name}` : child.name;
+      nodes.push({
+        id: child.id,
+        name: child.name,
+        mimeType: child.mimeType,
+        isFolder,
+        ownerEmail: child.ownerEmail,
+        path,
+        parentId: current.id
+      });
+      if (isFolder) queue.push({ id: child.id, path });
+    }
+  }
+  return {
+    nodes,
+    folderCount: nodes.filter((n) => n.isFolder).length,
+    fileCount: nodes.filter((n) => !n.isFolder).length,
+    apiCalls
+  };
+}
+
+export interface ArchiveResult {
+  archiveFolderId: string;
+  archiveFolderUrl: string;
+  archiveLabel: string;
+  /** 同名封存已存在，改用時間戳後綴另建 */
+  usedTimestampSuffix: boolean;
+  copiedFiles: number;
+  createdFolders: number;
+  failures: Array<{ path: string; reason: string }>;
+  apiCalls: number;
+}
+
+async function createFolderDirect(
+  name: string,
+  parentId: string,
+  accessToken: string
+): Promise<{ id: string; url: string }> {
+  const res = await fetch(
+    'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id,name,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        name,
+        mimeType: 'application/vnd.google-apps.folder',
+        parents: [parentId]
+      })
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw buildDriveApiError(res.status, `建立封存資料夾「${name}」失敗`, err.error?.message || res.statusText);
+  }
+  const data = await res.json();
+  return { id: data.id, url: data.webViewLink || `https://drive.google.com/drive/folders/${data.id}` };
+}
+
+async function copyFileDirect(
+  fileId: string,
+  name: string,
+  parentId: string,
+  accessToken: string
+): Promise<void> {
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/copy?supportsAllDrives=true&fields=id`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ name, parents: [parentId] })
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw buildDriveApiError(res.status, `複製檔案「${name}」失敗`, err.error?.message || res.statusText);
+  }
+}
+
+/**
+ * 把掃描結果複製到管理人 My Drive「📁 採購管理封存/{label}/」。
+ * ownerEmailFilter 有值時只複製該成員擁有的項目（保留原路徑結構，祖先資料夾重建）。
+ * 同名 label 已存在時自動加時間戳後綴另建，不混入舊封存。
+ */
+export async function archiveSharedTree(params: {
+  accessToken: string;
+  scan: SharedTreeScan;
+  label: string;
+  ownerEmailFilter?: string;
+  onProgress?: (done: number, total: number, currentPath: string) => void;
+}): Promise<ArchiveResult> {
+  const { accessToken, scan, label } = params;
+  const ownerFilter = params.ownerEmailFilter
+    ? normalizeEmail(params.ownerEmailFilter)
+    : '';
+  let apiCalls = 0;
+
+  const archiveRoot = await getOrCreateFolder(ARCHIVE_ROOT_FOLDER_NAME, undefined, accessToken, {
+    allowRootCreation: true
+  });
+  apiCalls += 1;
+
+  // 檢查同名封存是否已存在（1 次 list）
+  const existingChildren = await listAllChildren(archiveRoot.id, accessToken);
+  apiCalls += 1;
+  let finalLabel = label;
+  let usedTimestampSuffix = false;
+  if (existingChildren.some((c) => c.name === label)) {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    finalLabel = `${label}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    usedTimestampSuffix = true;
+  }
+  const destRoot = await createFolderDirect(finalLabel, archiveRoot.id, accessToken);
+  apiCalls += 1;
+
+  const targets = ownerFilter
+    ? scan.nodes.filter((n) => n.ownerEmail === ownerFilter)
+    : scan.nodes;
+  const targetIds = new Set(targets.map((n) => n.id));
+  // 需要重建的資料夾：目標資料夾本身 + 目標項目的祖先資料夾（保留路徑）
+  const folderPathToDestId = new Map<string, string>();
+  folderPathToDestId.set('', destRoot.id);
+  const failures: Array<{ path: string; reason: string }> = [];
+  let copiedFiles = 0;
+  let createdFolders = 0;
+
+  const ensureDestFolder = async (folderPath: string): Promise<string> => {
+    const cached = folderPathToDestId.get(folderPath);
+    if (cached) return cached;
+    const segments = folderPath.split('/');
+    const parentPath = segments.slice(0, -1).join('/');
+    const parentDestId = await ensureDestFolder(parentPath);
+    const created = await createFolderDirect(segments[segments.length - 1], parentDestId, accessToken);
+    apiCalls += 1;
+    createdFolders += 1;
+    folderPathToDestId.set(folderPath, created.id);
+    return created.id;
+  };
+
+  const sorted = [...targets].sort((a, b) => a.path.localeCompare(b.path));
+  let done = 0;
+  for (const node of sorted) {
+    done += 1;
+    params.onProgress?.(done, sorted.length, node.path);
+    try {
+      if (node.isFolder) {
+        await ensureDestFolder(node.path);
+      } else {
+        const parentPath = node.path.split('/').slice(0, -1).join('/');
+        const destParentId = await ensureDestFolder(parentPath);
+        await copyFileDirect(node.id, node.name, destParentId, accessToken);
+        apiCalls += 1;
+        copiedFiles += 1;
+      }
+    } catch (err: any) {
+      if (String(err?.message || '').includes('GOOGLE_AUTH_EXPIRED')) throw err;
+      failures.push({ path: node.path, reason: err?.message || '複製失敗' });
+    }
+  }
+  void targetIds;
+
+  return {
+    archiveFolderId: destRoot.id,
+    archiveFolderUrl: destRoot.url,
+    archiveLabel: finalLabel,
+    usedTimestampSuffix,
+    copiedFiles,
+    createdFolders,
+    failures,
+    apiCalls
+  };
+}
+
+/** 讀共用根目錄 permissions（1 次 API），供共用名單變動警示比對。 */
+export async function listSharedRootPermissions(
+  accessToken: string,
+  rootFolderId: string
+): Promise<Array<{ email: string; role: string }>> {
+  const perms = await listFolderPermissions(rootFolderId, accessToken);
+  return perms
+    .filter((p) => p.type === 'user' && p.emailAddress)
+    .map((p) => ({ email: normalizeEmail(p.emailAddress), role: p.role || '' }));
+}
+
+/** 解除某成員在共用根目錄的共用權限（子層繼承權限一併失效）。回傳是否真的有移除。 */
+export async function removeSharedRootPermission(
+  accessToken: string,
+  rootFolderId: string,
+  email: string
+): Promise<boolean> {
+  const target = normalizeEmail(email);
+  const perms = await listFolderPermissions(rootFolderId, accessToken);
+  const existing = perms.find(
+    (p) => p.type === 'user' && normalizeEmail(p.emailAddress) === target && p.role !== 'owner'
+  );
+  if (!existing) return false;
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(rootFolderId)}/permissions/${encodeURIComponent(existing.id)}?supportsAllDrives=true`,
+    { method: 'DELETE', headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw buildDriveApiError(res.status, '解除 Drive 共用權限失敗', err.error?.message || res.statusText);
+  }
+  return true;
+}

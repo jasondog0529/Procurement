@@ -107,7 +107,11 @@ import {
   SYSTEM_DATABASE_FOLDER_NAME,
   trashProcurementCaseFolder,
   verifyCaseNodesWithDrive,
-  verifySingleNodeInDrive
+  verifySingleNodeInDrive,
+  archiveSharedTree,
+  listSharedRootPermissions,
+  removeSharedRootPermission,
+  scanSharedTree
 } from './services/googleDriveService';
 import {
   createProcurementSpreadsheet,
@@ -281,6 +285,19 @@ export default function App() {
   const [syncMode, setSyncMode] = useState<CloudSyncMode>(() => loadCloudSyncMode());
   const [sharedDriveConfig, setSharedDriveConfig] = useState<TeamWorkspaceDriveConfig | null>(null);
   const [isSyncingSharedDrive, setIsSyncingSharedDrive] = useState(false);
+  const [isArchivingSharedDrive, setIsArchivingSharedDrive] = useState(false);
+  const [archiveProgressText, setArchiveProgressText] = useState('');
+  const [lastArchiveBackupAt, setLastArchiveBackupAt] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem('progov.lastArchiveBackupAt');
+    } catch {
+      return null;
+    }
+  });
+  const [sharingDiff, setSharingDiff] = useState<{
+    missingInDrive: string[];
+    extraInDrive: string[];
+  } | null>(null);
   const [isConsolidatingDriveFolders, setIsConsolidatingDriveFolders] = useState(false);
   const [isMirroringPersonalDrive, setIsMirroringPersonalDrive] = useState(false);
   const [isImportingPersonalDrive, setIsImportingPersonalDrive] = useState(false);
@@ -2673,6 +2690,236 @@ export default function App() {
       sharedDriveConfig?.sharedDriveRootFolderId,
       createdSheetUrl
     ]);
+
+
+    // ─── 共用樹封存備份三件套 ───
+    const handleArchiveSharedDrive = async () => {
+      if (
+        !ensurePermission(
+          workspaceAccess.role === 'admin' && workspaceAccess.status === 'authorized',
+          '僅系統管理員可執行共用目錄封存備份。'
+        )
+      ) {
+        return;
+      }
+      const activeToken = await requireToken();
+      if (!activeToken) return;
+      const { rootId } = await resolveEffectiveSharedDriveRootId();
+      if (!rootId) {
+        showToast('尚未綁定共用總目錄，無法封存備份。', 'error');
+        return;
+      }
+      setIsArchivingSharedDrive(true);
+      setArchiveProgressText('掃描共用目錄中...');
+      try {
+        const scan = await scanSharedTree(activeToken, rootId);
+        const now = new Date();
+        const label = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+        const estimatedCalls = scan.apiCalls + scan.fileCount + scan.folderCount + 3;
+        setIsArchivingSharedDrive(false);
+        setArchiveProgressText('');
+        setConfirmConfig({
+          isOpen: true,
+          title: '封存備份共用目錄',
+          description: `將共用總目錄整棵樹複製到您 My Drive 的「📁 採購管理封存／${label}」（同月已有封存時自動另建時間戳版本，不會混入舊封存）。`,
+          details: [
+            `資料夾 ${scan.folderCount} 個、檔案 ${scan.fileCount} 個`,
+            `預估 Drive API 呼叫約 ${estimatedCalls} 次（掃描已用 ${scan.apiCalls} 次）`,
+            '複製品擁有者為管理人，不影響現有共用與檔案'
+          ],
+          confirmLabel: '開始封存備份',
+          onConfirm: async () => {
+            setConfirmConfig((prev) => ({ ...prev, isOpen: false }));
+            setIsArchivingSharedDrive(true);
+            try {
+              const result = await archiveSharedTree({
+                accessToken: activeToken,
+                scan,
+                label,
+                onProgress: (done, total, currentPath) =>
+                  setArchiveProgressText(`複製中 ${done}/${total}：${currentPath}`)
+              });
+              const finishedAt = new Date().toISOString();
+              try {
+                window.localStorage.setItem('progov.lastArchiveBackupAt', finishedAt);
+              } catch {
+                // ignore
+              }
+              setLastArchiveBackupAt(finishedAt);
+              if (result.failures.length > 0) {
+                showToast(
+                  `封存備份完成（${result.archiveLabel}）：複製 ${result.copiedFiles} 個檔案，${result.failures.length} 個失敗（${result.failures[0].path}：${result.failures[0].reason}）。`,
+                  'error',
+                  { url: result.archiveFolderUrl, label: '開啟封存資料夾' }
+                );
+              } else {
+                showToast(
+                  `封存備份完成（${result.archiveLabel}）：複製 ${result.copiedFiles} 個檔案、建立 ${result.createdFolders} 個資料夾。`,
+                  'success',
+                  { url: result.archiveFolderUrl, label: '開啟封存資料夾' }
+                );
+              }
+            } catch (err) {
+              handleWorkspaceApiError('封存備份共用目錄', err);
+            } finally {
+              setIsArchivingSharedDrive(false);
+              setArchiveProgressText('');
+            }
+          }
+        });
+      } catch (err) {
+        setIsArchivingSharedDrive(false);
+        setArchiveProgressText('');
+        handleWorkspaceApiError('掃描共用目錄', err);
+      }
+    };
+
+    // 開啟權限管理頁時查一次共用名單差異（1 次 API，不輪詢）
+    useEffect(() => {
+      if (!isPermissionsModalOpen) return;
+      if (workspaceAccess.role !== 'admin' || workspaceAccess.status !== 'authorized') return;
+      const activeToken = getCachedAccessToken() || accessTokenRef.current;
+      const rootId = sharedDriveConfigRef.current?.sharedDriveRootFolderId;
+      if (!activeToken || !rootId) return;
+      let cancelled = false;
+      void (async () => {
+        try {
+          const drivePerms = await listSharedRootPermissions(activeToken, rootId);
+          if (cancelled) return;
+          const driveEmails = new Set(drivePerms.map((p) => p.email));
+          const activeMemberEmails = latestTeamMembersRef.current
+            .filter((m) => m.status === 'active')
+            .map((m) => normalizeEmail(m.email))
+            .filter(Boolean);
+          const memberEmailSet = new Set(activeMemberEmails);
+          setSharingDiff({
+            missingInDrive: activeMemberEmails.filter((e) => !driveEmails.has(e)),
+            extraInDrive: drivePerms
+              .map((p) => p.email)
+              .filter((e) => !memberEmailSet.has(e))
+          });
+        } catch {
+          if (!cancelled) setSharingDiff(null);
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }, [isPermissionsModalOpen, workspaceAccess.role, workspaceAccess.status]);
+
+    // 移除成員：先備份該成員擁有的檔案 → 解除 Drive 共用 → 移除系統名單
+    const handleRemoveMemberWithBackup = async (memberId: string) => {
+      const member = latestTeamMembersRef.current.find((m) => m.id === memberId);
+      const memberEmail = normalizeEmail(member?.email);
+      const doRemove = async () => {
+        await removeTeamMember(memberId);
+        showToast('已移除該成員之團隊工作區授權。', 'info');
+      };
+      const activeToken = getCachedAccessToken() || accessTokenRef.current;
+      const { rootId } = await resolveEffectiveSharedDriveRootId().catch(() => ({
+        rootId: undefined
+      }));
+      if (!member || !memberEmail || !activeToken || !rootId) {
+        setConfirmConfig({
+          isOpen: true,
+          title: '移除成員授權',
+          description: `確定移除「${member?.displayName || memberEmail || memberId}」的團隊授權？目前無法掃描其擁有的檔案（缺 Drive 授權或共用目錄未綁定），將直接移除系統名單。`,
+          confirmLabel: '確定移除',
+          isDestructive: true,
+          onConfirm: async () => {
+            setConfirmConfig((prev) => ({ ...prev, isOpen: false }));
+            await doRemove();
+          }
+        });
+        return;
+      }
+      setIsArchivingSharedDrive(true);
+      setArchiveProgressText(`掃描 ${memberEmail} 擁有的檔案中...`);
+      try {
+        const scan = await scanSharedTree(activeToken, rootId);
+        const owned = scan.nodes.filter((n) => n.ownerEmail === memberEmail);
+        const ownedFiles = owned.filter((n) => !n.isFolder).length;
+        setIsArchivingSharedDrive(false);
+        setArchiveProgressText('');
+        if (owned.length === 0) {
+          setConfirmConfig({
+            isOpen: true,
+            title: '移除成員授權',
+            description: `「${member.displayName}（${memberEmail}）」在共用目錄中沒有擁有任何檔案，無需備份。確定解除其 Drive 共用並移除系統名單？`,
+            confirmLabel: '解除共用並移除',
+            isDestructive: true,
+            onConfirm: async () => {
+              setConfirmConfig((prev) => ({ ...prev, isOpen: false }));
+              await removeSharedRootPermission(activeToken, rootId, memberEmail).catch(() => false);
+              await doRemove();
+            }
+          });
+          return;
+        }
+        const now = new Date();
+        const pad = (n: number) => String(n).padStart(2, '0');
+        const label = `解除共用-${memberEmail}-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+        setConfirmConfig({
+          isOpen: true,
+          title: '解除共用前備份',
+          description: `「${member.displayName}（${memberEmail}）」在共用目錄中擁有 ${owned.length} 個項目（檔案 ${ownedFiles} 個）。將先複製到「📁 採購管理封存／${label}」，備份成功才解除 Drive 共用並移除系統名單。`,
+          details: [
+            `預估 Drive API 呼叫約 ${scan.apiCalls + owned.length + 3} 次（掃描已用 ${scan.apiCalls} 次）`,
+            '備份失敗將中止移除，可再決定是否強制移除'
+          ],
+          confirmLabel: '備份後解除共用並移除',
+          isDestructive: true,
+          onConfirm: async () => {
+            setConfirmConfig((prev) => ({ ...prev, isOpen: false }));
+            setIsArchivingSharedDrive(true);
+            try {
+              const result = await archiveSharedTree({
+                accessToken: activeToken,
+                scan,
+                label,
+                ownerEmailFilter: memberEmail,
+                onProgress: (done, total, currentPath) =>
+                  setArchiveProgressText(`備份中 ${done}/${total}：${currentPath}`)
+              });
+              if (result.failures.length > 0) {
+                throw new Error(
+                  `${result.failures.length} 個項目備份失敗（${result.failures[0].path}：${result.failures[0].reason}）`
+                );
+              }
+              await removeSharedRootPermission(activeToken, rootId, memberEmail);
+              await doRemove();
+              showToast(
+                `已備份 ${result.copiedFiles} 個檔案至封存（${result.archiveLabel}），並解除共用、移除成員。`,
+                'success',
+                { url: result.archiveFolderUrl, label: '開啟封存資料夾' }
+              );
+            } catch (err: any) {
+              setConfirmConfig({
+                isOpen: true,
+                title: '備份失敗，已中止移除',
+                description: `解除共用前備份失敗：${err?.message || err}。成員尚未被移除。是否不備份、強制解除共用並移除？`,
+                confirmLabel: '強制移除（不備份）',
+                isDestructive: true,
+                onConfirm: async () => {
+                  setConfirmConfig((prev) => ({ ...prev, isOpen: false }));
+                  await removeSharedRootPermission(activeToken, rootId, memberEmail).catch(
+                    () => false
+                  );
+                  await doRemove();
+                }
+              });
+            } finally {
+              setIsArchivingSharedDrive(false);
+              setArchiveProgressText('');
+            }
+          }
+        });
+      } catch (err) {
+        setIsArchivingSharedDrive(false);
+        setArchiveProgressText('');
+        handleWorkspaceApiError('掃描成員擁有檔案', err);
+      }
+    };
 
     const handleSetupSharedTeamDrive = async (customFolderUrlOrId?: string) => {
       if (
@@ -6005,10 +6252,12 @@ export default function App() {
             );
           }
         }}
-        onRemoveMember={async (memberId) => {
-          await removeTeamMember(memberId);
-          showToast('已移除該成員之團隊工作區授權。', 'info');
-        }}
+        onRemoveMember={handleRemoveMemberWithBackup}
+        lastArchiveBackupAt={lastArchiveBackupAt}
+        isArchivingSharedDrive={isArchivingSharedDrive}
+        archiveProgressText={archiveProgressText}
+        onArchiveSharedDrive={handleArchiveSharedDrive}
+        sharingDiff={sharingDiff}
         onGoogleSignIn={handleGoogleSignIn}
       />
 

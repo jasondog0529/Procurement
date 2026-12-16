@@ -57,6 +57,13 @@ interface PermissionManagementModalProps {
   }) => Promise<void>;
   onRemoveMember: (memberId: string) => Promise<void>;
   onGoogleSignIn?: () => void;
+  /** 上次封存備份時間（ISO），null 表示從未備份 */
+  lastArchiveBackupAt?: string | null;
+  isArchivingSharedDrive?: boolean;
+  archiveProgressText?: string;
+  onArchiveSharedDrive?: () => Promise<void>;
+  /** 共用名單與系統成員差異（開頁時查一次），null 表示未查或無差異 */
+  sharingDiff?: { missingInDrive: string[]; extraInDrive: string[] } | null;
 }
 
 const ROLE_ORDER: TeamRole[] = ['admin', 'handler', 'accountant', 'viewer'];
@@ -76,7 +83,12 @@ export const PermissionManagementModal: React.FC<PermissionManagementModalProps>
   onSyncMemberDrive,
   onSaveMember,
   onRemoveMember,
-  onGoogleSignIn
+  onGoogleSignIn,
+  lastArchiveBackupAt = null,
+  isArchivingSharedDrive = false,
+  archiveProgressText = '',
+  onArchiveSharedDrive,
+  sharingDiff = null
 }) => {
   const [activeTab, setActiveTab] = useState<'members' | 'matrix'>(
     access.permissions.canManagePermissions ? 'members' : 'matrix'
@@ -433,6 +445,79 @@ export const PermissionManagementModal: React.FC<PermissionManagementModalProps>
                           className="flex-1 min-w-0 px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-mono text-[11px] text-slate-800"
                         />
                       </div>
+                    </div>
+                  )}
+
+                  {/* 封存備份與共用名單警示 */}
+                  {onArchiveSharedDrive && (
+                    <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-bold text-slate-900 text-sm">
+                          共用目錄封存備份
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isArchivingSharedDrive || !hasGoogleToken || !sharedDriveConfig?.sharedDriveRootFolderId}
+                          onClick={() => void onArchiveSharedDrive()}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs transition-colors disabled:opacity-50"
+                        >
+                          {isArchivingSharedDrive ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <FolderSync className="w-3.5 h-3.5" />
+                          )}
+                          <span>{isArchivingSharedDrive ? '封存備份中...' : '封存備份共用目錄'}</span>
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-slate-600 leading-relaxed">
+                        將共用總目錄整棵樹複製到您 My Drive 的「📁 採購管理封存／當月」，
+                        複製品擁有者為管理人，承辦離職或誤刪可救回。執行前會先掃描並告知檔案數與預估 API 呼叫量，確認後才複製。
+                      </p>
+                      <div className="text-[11px] text-slate-600">
+                        上次備份：
+                        {lastArchiveBackupAt
+                          ? new Date(lastArchiveBackupAt).toLocaleString('zh-TW')
+                          : '尚無紀錄'}
+                      </div>
+                      {(!lastArchiveBackupAt ||
+                        Date.now() - new Date(lastArchiveBackupAt).getTime() > 30 * 24 * 3600 * 1000) && (
+                        <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-bold flex items-center gap-1.5">
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {lastArchiveBackupAt
+                              ? '距上次封存備份已超過 30 天，建議執行每月備份。'
+                              : '尚未執行過封存備份，建議先備份一次。'}
+                          </span>
+                        </div>
+                      )}
+                      {isArchivingSharedDrive && archiveProgressText && (
+                        <div className="text-[11px] font-mono text-slate-600 truncate">
+                          {archiveProgressText}
+                        </div>
+                      )}
+                      {sharingDiff &&
+                        (sharingDiff.missingInDrive.length > 0 ||
+                          sharingDiff.extraInDrive.length > 0) && (
+                          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-[11px] space-y-1">
+                            <div className="font-bold flex items-center gap-1.5">
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                              <span>共用名單與系統成員不一致</span>
+                            </div>
+                            {sharingDiff.missingInDrive.length > 0 && (
+                              <div>
+                                系統有成員但共用目錄沒有權限（可能被移除共用或尚未派發）：
+                                <span className="font-mono">{sharingDiff.missingInDrive.join('、')}</span>
+                              </div>
+                            )}
+                            {sharingDiff.extraInDrive.length > 0 && (
+                              <div>
+                                共用目錄有權限但不在系統名單：
+                                <span className="font-mono">{sharingDiff.extraInDrive.join('、')}</span>
+                              </div>
+                            )}
+                            <div>可按上方「一鍵啟用／同步」重新派發，或確認是否為離職/異動。</div>
+                          </div>
+                        )}
                     </div>
                   )}
 
