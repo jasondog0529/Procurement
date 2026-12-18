@@ -28,6 +28,7 @@ import {
   collectDeletedBudgetTombstoneKeys,
   isBudgetTombstoned
 } from './deletionTombstones';
+import { dedupeCaseHistory, isDuplicateHistoryEntry } from './historyDedupe';
 
 export interface SheetCreationResult {
   spreadsheetId: string;
@@ -486,7 +487,53 @@ export function buildPaymentReimbursementSheetValues(
 export function buildCaseHistorySheetValues(
   caseHistory: CaseHistoryEntry[] = []
 ): (string | number)[][] {
-  return [CASE_HISTORY_HEADERS, ...caseHistory.map(formatCaseHistoryRow)];
+  // B-09：匯出端最後防線。雙分頁／雙帳號各自產生的同事件在此合併去重，
+  // 只保留最早一筆，避免 Sheet 與 Telegram 重複跳通知。
+  return [CASE_HISTORY_HEADERS, ...dedupeCaseHistory(caseHistory).map(formatCaseHistoryRow)];
+}
+
+/** 將 Sheet Case_History 列還原為歷程條目（供直接 append 前去重比對）。 */
+function parseCaseHistorySheetRows(values: any[][]): CaseHistoryEntry[] {
+  if (!values || values.length === 0) return [];
+  const header = (values[0] || []).map((v) => String(v ?? '').trim());
+  const isCurrentLayout = header[0] === '異動時間' && header[1] === '採購案號';
+  const start = isCurrentLayout || header.includes('異動時間') ? 1 : 0;
+  const entries: CaseHistoryEntry[] = [];
+  for (let i = start; i < values.length; i++) {
+    const row = values[i] || [];
+    if (!isCurrentLayout) continue;
+    const actionLabel = String(row[3] ?? '').trim();
+    const rocDateTime = String(row[0] ?? '').trim();
+    if (!rocDateTime || !actionLabel) continue;
+    const awardRaw = row[11];
+    entries.push({
+      id: `sheet-history-${i}`,
+      timestamp: '',
+      rocDateTime,
+      action: actionLabel.includes('刪除')
+        ? 'deleted'
+        : actionLabel.includes('新增')
+          ? 'created'
+          : 'updated',
+      fiscalYear: Number(row[8]) || 116,
+      budgetCode: String(row[7] ?? '').trim().replace(/^'+/, ''),
+      caseNumber: String(row[1] ?? '').trim().replace(/^'+/, ''),
+      caseName: String(row[2] ?? '').trim(),
+      category: String(row[9] ?? '').trim(),
+      budgetAmount: Number(row[10]) || 0,
+      awardAmount:
+        awardRaw === undefined || awardRaw === null || String(awardRaw).includes('決標')
+          ? undefined
+          : Number(awardRaw) || 0,
+      reimbursedAmount: Number(row[12]) || 0,
+      lastStageName: String(row[6] ?? '').trim(),
+      contractorName: String(row[13] ?? '').trim() || undefined,
+      driveCleanupStatus: String(row[14] ?? '').trim(),
+      operatorEmail: String(row[5] ?? '').trim() || undefined,
+      note: String(row[4] ?? '').trim()
+    });
+  }
+  return entries;
 }
 
 /**
@@ -1006,6 +1053,27 @@ export async function recordCaseDeletionInSheet(
         })
       }
     ).catch(() => undefined);
+  }
+
+  // 2-C. B-09：直接 append 前先讀既有歷程去重，避免第二分頁／第二帳號
+  // 重複刪除同一案時 Sheet 先跳兩列、Telegram 跟著跳兩次。
+  // 讀取失敗時維持原行為（照常 append），整表同步匯出仍有去重防線。
+  if (hasHistoryTab) {
+    try {
+      const existingRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/Case_History!A1:O?majorDimension=ROWS`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      if (existingRes.ok) {
+        const existingData = await existingRes.json();
+        const existingEntries = parseCaseHistorySheetRows(existingData.values || []);
+        if (isDuplicateHistoryEntry(existingEntries, entry)) {
+          return { historyAppended: false, masterUpdated: false, spreadsheetUrl };
+        }
+      }
+    } catch {
+      // 非致命：讀不到既有歷程時照常 append，匯出端去重仍會擋下重複列。
+    }
   }
 
   // 3. 追加寫入本筆刪除歷程至 Case_History

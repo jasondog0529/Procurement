@@ -94,10 +94,10 @@ export function useBudgetStore(repository: IDataRepository, recordBudgetHistory?
 
   const deleteBudgetItem = (budgetId: string) => {
     const target = budgets.find((b) => b.id === budgetId);
-    if (target) {
-      recordBudgetHistory?.(target, 'deleted',
-        `刪除預算項目 ${target.budgetCode} ${target.subjectName} ${fmtNT(totalOf(target))}`);
-    }
+    // B-09：目標已不存在時刪除為冪等操作，不新增歷程、不重複標記待刪除。
+    if (!target) return;
+    recordBudgetHistory?.(target, 'deleted',
+      `刪除預算項目 ${target.budgetCode} ${target.subjectName} ${fmtNT(totalOf(target))}`);
     markPendingDeletedBudgetIds([budgetId]);
     setBudgets((prev) => prev.filter((b) => b.id !== budgetId));
     setLocalBudgetMutationSeq((seq) => seq + 1);
@@ -105,13 +105,13 @@ export function useBudgetStore(repository: IDataRepository, recordBudgetHistory?
 
   const batchDeleteBudgetItems = (budgetIds: string[]) => {
     const targets = budgets.filter((b) => budgetIds.includes(b.id));
-    if (targets.length > 0) {
-      recordBudgetHistory?.(targets[0], 'deleted',
-        `批次刪除預算項目 ${targets.length} 筆：` +
-        targets.map((t) => `${t.budgetCode} ${t.subjectName} ${fmtNT(totalOf(t))}`).join('；'));
-    }
-    const idSet = new Set(budgetIds);
-    markPendingDeletedBudgetIds(budgetIds);
+    // B-09：整批目標都已不存在時不新增歷程，避免重複批次刪除灌水。
+    if (targets.length === 0) return;
+    recordBudgetHistory?.(targets[0], 'deleted',
+      `批次刪除預算項目 ${targets.length} 筆：` +
+      targets.map((t) => `${t.budgetCode} ${t.subjectName} ${fmtNT(totalOf(t))}`).join('；'));
+    const idSet = new Set(targets.map((t) => t.id));
+    markPendingDeletedBudgetIds(Array.from(idSet));
     setBudgets((prev) => prev.filter((b) => !idSet.has(b.id)));
     setLocalBudgetMutationSeq((seq) => seq + 1);
   };

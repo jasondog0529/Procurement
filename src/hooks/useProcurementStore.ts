@@ -28,14 +28,25 @@ import {
   markPendingDirtyCaseIds
 } from '../services/repository/DataRepository';
 import { BOOTSTRAP_ADMIN_EMAIL, normalizeEmail } from '../services/permissions';
+import { appendHistoryEntryDeduped, dedupeCaseHistory } from '../services/historyDedupe';
 
 export function useProcurementStore(repository: IDataRepository) {
   const [cases, setCases] = useState<ProcurementCase[]>(() => {
     return repository.loadSnapshotSync().cases;
   });
-  const [caseHistory, setCaseHistory] = useState<CaseHistoryEntry[]>(() => {
-    return repository.loadSnapshotSync().caseHistory;
+  const [caseHistory, setCaseHistoryState] = useState<CaseHistoryEntry[]>(() => {
+    return dedupeCaseHistory(repository.loadSnapshotSync().caseHistory || []);
   });
+
+  // B-09：所有歷程寫入（本機產生、Firestore snapshot、遠端快照）都經去重，
+  // 第二分頁／第二帳號 stale 清單產生的同事件不會在合併後重複出現。
+  const setCaseHistory = (
+    next: CaseHistoryEntry[] | ((prev: CaseHistoryEntry[]) => CaseHistoryEntry[])
+  ) => {
+    setCaseHistoryState((prev) =>
+      dedupeCaseHistory(typeof next === 'function' ? next(prev) : next || [])
+    );
+  };
   const [localMutationSeq, setLocalMutationSeq] = useState(0);
 
   const isFirstSave = useRef(true);
@@ -103,7 +114,7 @@ export function useProcurementStore(repository: IDataRepository) {
   };
 
   const recordHistory = (entry: CaseHistoryEntry) => {
-    setCaseHistory((prev) => [entry, ...prev].slice(0, 1000));
+    setCaseHistoryState((prev) => appendHistoryEntryDeduped(prev, entry));
   };
 
 
@@ -298,13 +309,15 @@ export function useProcurementStore(repository: IDataRepository) {
   };
 
   const deleteCase = (caseId: string) => {
+    // B-09：目標已不存在時刪除為冪等操作，不再產生歷程或待刪除標記。
+    if (!cases.some((c) => c.id === caseId)) return;
     markPendingDeletedCaseIds([caseId]);
     setCases((prev) => prev.filter((c) => c.id !== caseId));
     bumpLocalMutation();
   };
 
   const appendCaseHistory = (entry: CaseHistoryEntry) => {
-    setCaseHistory((prev) => [entry, ...prev]);
+    setCaseHistoryState((prev) => appendHistoryEntryDeduped(prev, entry));
     bumpLocalMutation();
   };
 

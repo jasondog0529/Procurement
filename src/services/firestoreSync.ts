@@ -63,6 +63,11 @@ import {
   isBudgetTombstoned
 } from './deletionTombstones';
 import {
+  dedupeCaseHistory,
+  isDuplicateHistoryEntry,
+  parseHistoryTime
+} from './historyDedupe';
+import {
   BOOTSTRAP_ADMIN_EMAIL,
   canUserEditBilling,
   canUserEditCase,
@@ -1104,6 +1109,8 @@ export async function startFirestoreWorkspaceSync(
   const cloudTimelineFingerprints = new Map<string, string>();
   const cloudPaymentFingerprints = new Map<string, string>();
   const cloudHistoryIds = new Set<string>();
+  // B-09：保留雲端歷程內容供語意去重（不只比對文件 ID）。
+  const cloudHistoryEntries = new Map<string, CaseHistoryEntry>();
   const knownLocalHistoryIdsAtHydration = new Set<string>();
 
   const cloudMasterCaseMap = new Map<string, ProcurementCase>();
@@ -1691,9 +1698,12 @@ export async function startFirestoreWorkspaceSync(
     const initialHistory: CaseHistoryEntry[] = [];
     if (historySnap) {
       cloudHistoryIds.clear();
+      cloudHistoryEntries.clear();
       historySnap.forEach((d) => {
         cloudHistoryIds.add(d.id);
-        initialHistory.push(stripFirestoreSystemFields(d.data()) as CaseHistoryEntry);
+        const entry = stripFirestoreSystemFields(d.data()) as CaseHistoryEntry;
+        cloudHistoryEntries.set(d.id, entry);
+        initialHistory.push(entry);
       });
       initialHistory.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
     }
@@ -3749,14 +3759,20 @@ export async function startFirestoreWorkspaceSync(
             snap.forEach((d) => {
               if (!cloudHistoryIds.has(d.id)) changed = true;
               nextIds.add(d.id);
-              nextHistory.push(stripFirestoreSystemFields(d.data()) as CaseHistoryEntry);
+              const entry = stripFirestoreSystemFields(d.data()) as CaseHistoryEntry;
+              cloudHistoryEntries.set(d.id, entry);
+              nextHistory.push(entry);
             });
 
             if (changed) {
               cloudHistoryIds.clear();
               nextIds.forEach((id) => cloudHistoryIds.add(id));
+              Array.from(cloudHistoryEntries.keys()).forEach((id) => {
+                if (!nextIds.has(id)) cloudHistoryEntries.delete(id);
+              });
               nextHistory.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
-              callbacks.onHistorySnapshot(nextHistory);
+              // B-09：合併端去重，雲端已有同事件重複文件時只呈現最早一筆。
+              callbacks.onHistorySnapshot(dedupeCaseHistory(nextHistory));
             }
           },
           (err) => {
@@ -5227,9 +5243,19 @@ export async function startFirestoreWorkspaceSync(
       // 3. Diff Case_History（新增、變更、刪除稽核紀錄皆依權限寫入）
       const canCreateHistory =
         perms.canDeleteCase || perms.canCreateCase || perms.canEditAllCases || perms.canEditOwnCases;
-      for (const h of snapshot.caseHistory) {
+      // B-09：依時間順序處理歷程寫入，同事件只讓最早一筆進 Firestore；
+      // 已在雲端的同指紋事件（第二分頁／第二帳號先寫入）也擋下後到重複。
+      const acceptedHistoryEntries: CaseHistoryEntry[] = Array.from(cloudHistoryEntries.values());
+      const chronologicalHistory = [...snapshot.caseHistory].sort(
+        (a, b) => (parseHistoryTime(a) || 0) - (parseHistoryTime(b) || 0)
+      );
+      for (const h of chronologicalHistory) {
         const docId = sanitizeDocId(h.id);
         if (!cloudHistoryIds.has(docId)) {
+          if (isDuplicateHistoryEntry(acceptedHistoryEntries, h)) {
+            continue;
+          }
+          acceptedHistoryEntries.push(h);
           if (currentAccess.role !== 'admin' && knownLocalHistoryIdsAtHydration.has(docId)) {
             continue;
           }
@@ -5265,6 +5291,7 @@ export async function startFirestoreWorkspaceSync(
             },
             onSuccess: () => {
               cloudHistoryIds.add(docId);
+              cloudHistoryEntries.set(docId, { ...h, id: docId });
             }
           });
         }
