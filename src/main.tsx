@@ -39,6 +39,15 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator && import.meta
               void registration.update().catch(() => {});
             }
           });
+          // B-09 follow-up：Publish 後若分頁一直保持可見，舊版只在
+          // 載入／切回分頁時檢查更新，可能長時間跑舊 JS。
+          // 每 60 秒主動檢查一次，新版就緒後由 controllerchange 重載。
+          window.setInterval(() => {
+            void registration.update().catch(() => {});
+          }, 60_000);
+          window.addEventListener('focus', () => {
+            void registration.update().catch(() => {});
+          });
         },
         onRegisterError: () => {
           // 忽略受限瀏覽器（如無痕或 App 內建 WebView）之 Service Worker 註冊限制

@@ -28,7 +28,10 @@ import {
   collectDeletedBudgetTombstoneKeys,
   isBudgetTombstoned
 } from './deletionTombstones';
-import { dedupeCaseHistory, isDuplicateHistoryEntry } from './historyDedupe';
+import {
+  isDuplicateHistoryEntry,
+  mergeCaseHistoryEntries
+} from './historyDedupe';
 
 export interface SheetCreationResult {
   spreadsheetId: string;
@@ -485,11 +488,17 @@ export function buildPaymentReimbursementSheetValues(
 }
 
 export function buildCaseHistorySheetValues(
-  caseHistory: CaseHistoryEntry[] = []
+  caseHistory: CaseHistoryEntry[] = [],
+  existingSheetValues: any[][] = []
 ): (string | number)[][] {
-  // B-09：匯出端最後防線。雙分頁／雙帳號各自產生的同事件在此合併去重，
-  // 只保留最早一筆，避免 Sheet 與 Telegram 重複跳通知。
-  return [CASE_HISTORY_HEADERS, ...dedupeCaseHistory(caseHistory).map(formatCaseHistoryRow)];
+  // B-09 follow-up：完整匯出不能只相信匯出端本機 history。
+  // 承辦權限或 stale 分頁可能讓本機清單不完整，Sheet 舊重複列
+  // 若不先讀回來合併，就會被原樣保留或在覆寫時把歷程洗掉。
+  // incoming 優先、既有 Sheet 列補齊，再全量語意去重；
+  // 移除的是較新的重複列，不會讓 Telegram 重推舊事件。
+  const existingEntries = parseCaseHistorySheetRows(existingSheetValues);
+  const merged = mergeCaseHistoryEntries(caseHistory, existingEntries);
+  return [CASE_HISTORY_HEADERS, ...merged.map(formatCaseHistoryRow)];
 }
 
 /** 將 Sheet Case_History 列還原為歷程條目（供直接 append 前去重比對）。 */
@@ -2054,6 +2063,31 @@ export async function syncProcurementSpreadsheet(
   // 1. 讀取目前試算表結構確認 6 個標準分頁是否存在（缺少則自動補建）
   await ensureRequiredProcurementTabs(spreadsheetId, accessToken);
 
+  // 1.5 B-09 follow-up：覆寫前先讀既有 Case_History。
+  // 匯出端本機 history 可能因權限或 stale 分頁不完整；合併既有列後
+  // 再去重覆寫，才能移除 Sheet 上殘留的 18:56 重複列，同時不洗掉歷程。
+  // 讀不到就明確失敗，不靜默用不完整清單覆寫。
+  const existingHistoryRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodedId}/values/Case_History!A1:O?majorDimension=ROWS`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`
+      }
+    }
+  );
+  if (!existingHistoryRes.ok) {
+    const err = await existingHistoryRes.json().catch(() => ({}));
+    throw buildSheetsApiError(
+      existingHistoryRes.status,
+      `讀取既有 Case_History 失敗，已停止覆寫以免洗掉歷程: ${err.error?.message || existingHistoryRes.statusText}`
+    );
+  }
+  const existingHistoryData = await existingHistoryRes.json().catch(() => ({}));
+  const caseHistoryValues = buildCaseHistorySheetValues(
+    caseHistory,
+    existingHistoryData.values || []
+  );
+
   // 2. 先清空既有資料列，避免刪除案件後舊列殘留
   const clearRanges = [
     'Visual_Dashboard!A1:D24',
@@ -2116,7 +2150,7 @@ export async function syncProcurementSpreadsheet(
           },
           {
             range: 'Case_History!A1:O',
-            values: buildCaseHistorySheetValues(caseHistory)
+            values: caseHistoryValues
           }
         ]
       })
