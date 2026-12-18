@@ -32,6 +32,7 @@ import {
   HealthCheckResult,
   loadCloudSyncMode,
   loadPendingCloudChangeCounts,
+  loadPendingDeletedBudgetIds,
   loadPendingDeletedCaseIds,
   loadPendingDirtyCaseIds,
   loadServerConfig,
@@ -124,6 +125,10 @@ import {
   syncProcurementSpreadsheet
 } from './services/googleSheetsService';
 import { syncCaseToCalendar } from './services/googleCalendarService';
+import {
+  collectDeletedBudgetTombstoneKeys,
+  isBudgetTombstoned
+} from './services/deletionTombstones';
 import { createProcurementDoc, DocTemplateType } from './services/googleDocsService';
 import { createProcurementVendorForm } from './services/googleFormsService';
 import { createBackupJsonString } from './services/googleSitesDeployGenerator';
@@ -556,6 +561,7 @@ export default function App() {
         caseHistory: snap.caseHistory,
         dirtyCaseIds: loadPendingDirtyCaseIds(),
         deletedCaseIds: loadPendingDeletedCaseIds(),
+        deletedBudgetIds: loadPendingDeletedBudgetIds(),
         fallbackActor: {
           uid: firebaseUser?.uid || user?.uid,
           email: normalizeEmail(firebaseUser?.email || user?.email) || undefined,
@@ -711,6 +717,7 @@ export default function App() {
             caseHistory: snapBefore.caseHistory,
             dirtyCaseIds: loadPendingDirtyCaseIds(),
             deletedCaseIds: loadPendingDeletedCaseIds(),
+            deletedBudgetIds: loadPendingDeletedBudgetIds(),
             fallbackActor: {
               uid: firebaseUser?.uid || user?.uid,
               email: normalizeEmail(firebaseUser?.email || user?.email) || undefined,
@@ -1973,7 +1980,12 @@ export default function App() {
         const seenBudgetCodes = new Set(
           effectiveBudgets.map((b) => `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`)
         );
+        const pendingDeletedBudgetIds = loadPendingDeletedBudgetIds();
+        const deletedBudgetTombstones = collectDeletedBudgetTombstoneKeys(snapshot.caseHistory);
         const missingBudgets = recoverRes.recoveredBudgets.filter((b) => {
+          // B-05/B-06：Drive 救援不得復活已刪除預算
+          if (pendingDeletedBudgetIds.has(b.id)) return false;
+          if (isBudgetTombstoned(deletedBudgetTombstones, b)) return false;
           const codeKey = `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`;
           if (seenBudgetIds.has(b.id) || seenBudgetCodes.has(codeKey)) return false;
           seenBudgetIds.add(b.id);
@@ -2061,6 +2073,7 @@ export default function App() {
             caseHistory: snapshot.caseHistory,
             dirtyCaseIds: loadPendingDirtyCaseIds(),
             deletedCaseIds: loadPendingDeletedCaseIds(),
+            deletedBudgetIds: loadPendingDeletedBudgetIds(),
             fallbackActor: {
               email:
                 options?.ownerEmailOverride ||
@@ -2157,7 +2170,12 @@ export default function App() {
         const seenBudgetCodes = new Set(
           snapshot.budgets.map((b) => `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`)
         );
+        const pendingDeletedBudgetIds = loadPendingDeletedBudgetIds();
+        const deletedBudgetTombstones = collectDeletedBudgetTombstoneKeys(snapshot.caseHistory);
         const missingBudgets = recoverRes.recoveredBudgets.filter((b) => {
+          // B-05/B-06：Drive 救援不得復活已刪除預算
+          if (pendingDeletedBudgetIds.has(b.id)) return false;
+          if (isBudgetTombstoned(deletedBudgetTombstones, b)) return false;
           const codeKey = `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`;
           if (seenBudgetIds.has(b.id) || seenBudgetCodes.has(codeKey)) return false;
           seenBudgetIds.add(b.id);

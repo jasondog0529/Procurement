@@ -398,6 +398,18 @@ export function clearPendingDeletedBudgetIds(budgetIds?: string[]): void {
   }
 }
 
+/**
+ * 只清除 dirty marker，保留 pending-delete marker。
+ * B-07：刪除 marker 只能在 master + legacy 刪除操作成功後由同步引擎
+ * 逐筆清除；forceSyncNow 成功後若整包清除，快照未到齊或 legacy 尚未
+ * 清完的刪除會被遺忘，之後 merge 把已刪資料帶回。
+ */
+export function clearPendingDirtyCloudChanges(): void {
+  persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_CASES, memoryDirtyCaseIds, new Set());
+  persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_BUDGETS, memoryDirtyBudgetIds, new Set());
+  notifyPendingSubscribers();
+}
+
 export function clearAllPendingCloudChanges(): void {
   persistIdSetToStore(STORAGE_KEYS.PENDING_DIRTY_CASES, memoryDirtyCaseIds, new Set());
   persistIdSetToStore(STORAGE_KEYS.PENDING_DELETED_CASES, memoryDeletedCaseIds, new Set());

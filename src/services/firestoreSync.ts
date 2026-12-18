@@ -46,6 +46,7 @@ import {
 import {
   clearAllPendingCloudChanges,
   clearPendingDeletedBudgetIds,
+  clearPendingDirtyCloudChanges,
   clearPendingDeletedCaseIds,
   clearPendingDirtyBudgetIds,
   clearPendingDirtyCaseIds,
@@ -57,6 +58,10 @@ import {
   loadPendingDirtyCaseIds,
   RepositorySnapshot
 } from './repository/DataRepository';
+import {
+  collectDeletedBudgetTombstoneKeys,
+  isBudgetTombstoned
+} from './deletionTombstones';
 import {
   BOOTSTRAP_ADMIN_EMAIL,
   canUserEditBilling,
@@ -1108,6 +1113,12 @@ export async function startFirestoreWorkspaceSync(
   const cloudPaymentDocIdsByCase = new Map<string, Set<string>>();
   const cloudBudgetsMap = new Map<string, BudgetItem>();
 
+  // B-07：pending-delete 的 orphan 處理必須等雲端快照到齊後才能執行。
+  // 若登入後、快照載入前就刪除，pushDiff 會誤判「雲端沒有此項目」，
+  // 清掉刪除 marker 後快照進來被刪項目又復活。
+  let casesSnapshotReceived = false;
+  let budgetsSnapshotReceived = false;
+
   let dashboardMeta: { hasValidServerCreatedAt: boolean; serverCreatedAt?: unknown } = {
     hasValidServerCreatedAt: false
   };
@@ -1548,6 +1559,9 @@ export async function startFirestoreWorkspaceSync(
           : Promise.resolve(null)
       ]);
 
+    casesSnapshotReceived = true;
+    budgetsSnapshotReceived = true;
+
     cloudMasterCaseMap.clear();
     cloudCaseFingerprints.clear();
     caseCloudMetaMap.clear();
@@ -1811,6 +1825,8 @@ export async function startFirestoreWorkspaceSync(
     legacyBudgets: BudgetItem[];
     personalCases?: ProcurementCase[];
     personalBudgets?: BudgetItem[];
+    pendingDeletedCaseIds?: Set<string>;
+    pendingDeletedBudgetIds?: Set<string>;
   }): {
     mergedCases: ProcurementCase[];
     mergedBudgets: BudgetItem[];
@@ -1837,6 +1853,10 @@ export async function startFirestoreWorkspaceSync(
       if (act === 'deleted') deletedCaseNumbers.add(k);
     }
 
+    // B-06：待刪除清單與歷程 tombstone 內的預算不得由 legacy 合併帶回。
+    const pendingDeletedBudgetIdSet =
+      params.pendingDeletedBudgetIds || loadPendingDeletedBudgetIds();
+    const deletedBudgetTombstones = collectDeletedBudgetTombstoneKeys(params.history);
     const seenBudgetIds = new Set(params.baseBudgets.map((b) => sanitizeDocId(b.id)));
     const seenBudgetCodes = new Set(
       params.baseBudgets.map((b) => `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`)
@@ -1844,6 +1864,8 @@ export async function startFirestoreWorkspaceSync(
     const missingBudgets: BudgetItem[] = [];
     for (const b of [...params.legacyBudgets, ...(params.personalBudgets || [])]) {
       const docId = sanitizeDocId(b.id);
+      if (pendingDeletedBudgetIdSet.has(docId)) continue;
+      if (isBudgetTombstoned(deletedBudgetTombstones, b)) continue;
       const codeKey = `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`;
       if (seenBudgetIds.has(docId) || (b.budgetCode && seenBudgetCodes.has(codeKey))) continue;
       seenBudgetIds.add(docId);
@@ -1851,11 +1873,14 @@ export async function startFirestoreWorkspaceSync(
       missingBudgets.push({ ...b, id: docId });
     }
 
+    const pendingDeletedCaseIdSet =
+      params.pendingDeletedCaseIds || loadPendingDeletedCaseIds();
     const seenCaseIds = new Set(params.baseCases.map((c) => sanitizeDocId(c.id)));
     const seenCaseNums = new Set(params.baseCases.map((c) => normNum(c.caseNumber)).filter(Boolean));
     const missingCases: ProcurementCase[] = [];
     for (const c of [...params.legacyCases, ...(params.personalCases || [])]) {
       const docId = sanitizeDocId(c.id);
+      if (pendingDeletedCaseIdSet.has(docId)) continue;
       const numKey = normNum(c.caseNumber);
       if (seenCaseIds.has(docId) || (numKey && seenCaseNums.has(numKey))) continue;
       if (numKey && deletedCaseNumbers.has(numKey)) continue;
@@ -3415,6 +3440,7 @@ export async function startFirestoreWorkspaceSync(
         query(casesCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)),
         (snap) => {
           if (disposed || snap.metadata.hasPendingWrites) return;
+          casesSnapshotReceived = true;
           const nextIds = new Set<string>();
           let changedFromKnown = snap.size !== cloudMasterCaseMap.size;
 
@@ -3597,6 +3623,7 @@ export async function startFirestoreWorkspaceSync(
         query(budgetsCol, where('workspaceId', '==', TEAM_WORKSPACE_ID)),
         (snap) => {
           if (disposed || snap.metadata.hasPendingWrites) return;
+          budgetsSnapshotReceived = true;
           const nextBudgets: BudgetItem[] = [];
           const nextIds = new Set<string>();
           let changedFromKnown = snap.size !== cloudBudgetFingerprints.size;
@@ -4985,6 +5012,8 @@ export async function startFirestoreWorkspaceSync(
           opType: OperationType.DELETE,
           apply: (batch) => {
             batch.delete(doc(casesCol, oldId));
+            // B-06：一併刪除 legacy 集合舊文件，避免 legacy 合併把已刪案件帶回
+            batch.delete(doc(legacyCasesCol, oldId));
           },
           onSuccess: () => {
             cloudCaseFingerprints.delete(oldId);
@@ -4999,12 +5028,35 @@ export async function startFirestoreWorkspaceSync(
         });
       }
 
-      if (explicitDeleteCaseIds && explicitDeleteCaseIds.size > 0) {
+      if (casesSnapshotReceived && explicitDeleteCaseIds && explicitDeleteCaseIds.size > 0) {
+        // B-07：Case_Master 查無此 ID 時仍須刪除 legacy 舊文件，否則 legacy
+        // 合併會把已刪案件帶回；不得直接清 marker，刪除成功後才清除。
         const orphanDeleteIds = Array.from(explicitDeleteCaseIds).filter(
           (id) => !localCaseIds.has(id) && !cloudCaseFingerprints.has(id)
         );
-        if (orphanDeleteIds.length > 0) {
-          clearPendingDeletedCaseIds(orphanDeleteIds);
+        if (perms.canDeleteCase) {
+          orphanDeleteIds.forEach((oldId) => {
+            ops.push({
+              kind: 'delete_case',
+              id: oldId,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.CASES}/${oldId}`,
+              opType: OperationType.DELETE,
+              apply: (batch) => {
+                batch.delete(doc(casesCol, oldId));
+                batch.delete(doc(legacyCasesCol, oldId));
+              },
+              onSuccess: () => {
+                cloudCaseFingerprints.delete(oldId);
+                cloudMasterCaseMap.delete(oldId);
+                cloudTimelineByCaseMap.delete(oldId);
+                cloudTimelineDocIdsByCase.delete(oldId);
+                cloudPaymentsByCaseMap.delete(oldId);
+                cloudPaymentDocIdsByCase.delete(oldId);
+                caseCreatorMap.delete(oldId);
+                caseCloudMetaMap.delete(oldId);
+              }
+            });
+          });
         }
       }
 
@@ -5128,6 +5180,8 @@ export async function startFirestoreWorkspaceSync(
           opType: OperationType.DELETE,
           apply: (batch) => {
             batch.delete(doc(budgetsCol, oldId));
+            // B-06：一併刪除 legacy 集合舊文件，避免 legacy 合併把已刪預算帶回
+            batch.delete(doc(legacyBudgetsCol, oldId));
           },
           onSuccess: () => {
             cloudBudgetFingerprints.delete(oldId);
@@ -5138,12 +5192,35 @@ export async function startFirestoreWorkspaceSync(
         });
       }
 
-      if (explicitDeleteBudgetIds && explicitDeleteBudgetIds.size > 0) {
+      if (
+        budgetsSnapshotReceived &&
+        explicitDeleteBudgetIds &&
+        explicitDeleteBudgetIds.size > 0
+      ) {
+        // B-07：Budget_Master 查無此 ID 時仍須刪除 legacy 舊文件，否則 legacy
+        // 合併會把已刪預算帶回；不得直接清 marker，刪除成功後才清除。
         const orphanBudgetDeleteIds = Array.from(explicitDeleteBudgetIds).filter(
           (id) => !localBudgetIds.has(id) && !cloudBudgetFingerprints.has(id)
         );
-        if (orphanBudgetDeleteIds.length > 0) {
-          clearPendingDeletedBudgetIds(orphanBudgetDeleteIds);
+        if (perms.canManageBudgets) {
+          orphanBudgetDeleteIds.forEach((oldId) => {
+            ops.push({
+              kind: 'delete_budget',
+              id: oldId,
+              path: `${wsPrefix}/${TEAM_COLLECTIONS.BUDGETS}/${oldId}`,
+              opType: OperationType.DELETE,
+              apply: (batch) => {
+                batch.delete(doc(budgetsCol, oldId));
+                batch.delete(doc(legacyBudgetsCol, oldId));
+              },
+              onSuccess: () => {
+                cloudBudgetFingerprints.delete(oldId);
+                cloudBudgetRollupFingerprints.delete(oldId);
+                cloudBudgetsMap.delete(oldId);
+                budgetCloudMetaMap.delete(oldId);
+              }
+            });
+          });
         }
       }
 
@@ -5560,10 +5637,14 @@ export async function startFirestoreWorkspaceSync(
         await attachWorkspaceListeners(currentAccess);
       }
 
+      // B-06/B-07：先擷取待刪除清單，push 成功後 marker 可能已被逐筆清除，
+      // 後續 legacy merge 仍須以此清單 + 歷程 tombstone 擋下已刪資料。
+      const pendingDeletedCaseIdsBeforePush = loadPendingDeletedCaseIds();
+      const pendingDeletedBudgetIdsBeforePush = loadPendingDeletedBudgetIds();
       const pushRes = await runSerializedPush(snapshot, {
         allowDeletes: false,
-        explicitDeleteCaseIds: loadPendingDeletedCaseIds(),
-        explicitDeleteBudgetIds: loadPendingDeletedBudgetIds(),
+        explicitDeleteCaseIds: pendingDeletedCaseIdsBeforePush,
+        explicitDeleteBudgetIds: pendingDeletedBudgetIdsBeforePush,
         skipBlockedPermissionOps: false
       });
 
@@ -5580,7 +5661,9 @@ export async function startFirestoreWorkspaceSync(
           baseBudgets: latestBudgets,
           history: snapshot.caseHistory || [],
           legacyCases: legacyCollections?.legacyCases || [],
-          legacyBudgets: legacyCollections?.legacyBudgets || []
+          legacyBudgets: legacyCollections?.legacyBudgets || [],
+          pendingDeletedCaseIds: pendingDeletedCaseIdsBeforePush,
+          pendingDeletedBudgetIds: pendingDeletedBudgetIdsBeforePush
         });
 
         let finalPullCases = fallbackMerged.mergedCases;
@@ -5605,7 +5688,9 @@ export async function startFirestoreWorkspaceSync(
         const finalPullBudgets = fallbackMerged.mergedBudgets;
 
         if (!pushRes.error) {
-          clearAllPendingCloudChanges();
+          // B-07：只清 dirty；pending-delete 只能在 master + legacy 刪除
+          // 操作成功後逐筆清除，快照未到齊/權限不足時保留 marker。
+          clearPendingDirtyCloudChanges();
           callbacks.onCasesSnapshot(finalPullCases);
           callbacks.onBudgetsSnapshot(finalPullBudgets);
           emitDiagnostics({
@@ -5657,6 +5742,10 @@ export async function startFirestoreWorkspaceSync(
       try {
         blockedPermissionOps.clear();
         ignoredNonCriticalPaths.clear();
+        // B-06：discard 會清 pending，但本次 legacy merge 仍須擋下
+        // 使用者已刪除的資料，先擷取清單再清除。
+        const pendingDeletedCaseIdsBeforeDiscard = loadPendingDeletedCaseIds();
+        const pendingDeletedBudgetIdsBeforeDiscard = loadPendingDeletedBudgetIds();
         clearAllPendingCloudChanges();
         deferredPushSnapshot = null;
         const isAdminRole = currentAccess.role === 'admin';
@@ -5700,7 +5789,9 @@ export async function startFirestoreWorkspaceSync(
           legacyCases: legacyCollections?.legacyCases || [],
           legacyBudgets: legacyCollections?.legacyBudgets || [],
           personalCases: isAdminRole ? legacyUserSnap?.cases || [] : [],
-          personalBudgets: isAdminRole ? legacyUserSnap?.budgets || [] : []
+          personalBudgets: isAdminRole ? legacyUserSnap?.budgets || [] : [],
+          pendingDeletedCaseIds: pendingDeletedCaseIdsBeforeDiscard,
+          pendingDeletedBudgetIds: pendingDeletedBudgetIdsBeforeDiscard
         });
 
         if (isAdminRole) {

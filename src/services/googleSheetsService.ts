@@ -24,6 +24,10 @@ import {
   STAGES
 } from './procurementDefaults';
 import { normalizeEmail } from './permissions';
+import {
+  collectDeletedBudgetTombstoneKeys,
+  isBudgetTombstoned
+} from './deletionTombstones';
 
 export interface SheetCreationResult {
   spreadsheetId: string;
@@ -1691,6 +1695,7 @@ export function reconcileSheetCaseMasterWithAppCases(params: {
   caseHistory: CaseHistoryEntry[];
   dirtyCaseIds?: Set<string>;
   deletedCaseIds?: Set<string>;
+  deletedBudgetIds?: Set<string>;
   fallbackActor?: { uid?: string; email?: string; name?: string };
 }): {
   mergedCases: ProcurementCase[];
@@ -1708,16 +1713,22 @@ export function reconcileSheetCaseMasterWithAppCases(params: {
     caseHistory,
     dirtyCaseIds,
     deletedCaseIds,
+    deletedBudgetIds,
     fallbackActor
   } = params;
 
   // 1. Merge Budget_Master rows first so Case_Master rows can resolve budgetItemId
+  // B-05：已刪除預算不得由 Sheet 舊列復活。pending-delete marker 在刪除
+  // 成功後會被清除，因此同時以 Case_History 預算刪除事件作長期 tombstone。
+  const deletedBudgetTombstones = collectDeletedBudgetTombstoneKeys(caseHistory);
   const seenBudgetIds = new Set(currentBudgets.map((b) => b.id));
   const seenBudgetCodes = new Set(
     currentBudgets.map((b) => `${b.fiscalYear || ''}::${String(b.budgetCode || '').trim()}`)
   );
   const newBudgets: BudgetItem[] = [];
   for (const sb of sheetSnapshot.budgets) {
+    if (deletedBudgetIds?.has(sb.id)) continue;
+    if (isBudgetTombstoned(deletedBudgetTombstones, sb)) continue;
     const codeKey = `${sb.fiscalYear || ''}::${String(sb.budgetCode || '').trim()}`;
     if (seenBudgetIds.has(sb.id) || seenBudgetCodes.has(codeKey)) continue;
     seenBudgetIds.add(sb.id);
