@@ -28,6 +28,7 @@ import {
   collectDeletedBudgetTombstoneKeys,
   isBudgetTombstoned
 } from './deletionTombstones';
+import { assertListShrinkAllowed } from './syncGuards';
 import {
   isDuplicateHistoryEntry,
   mergeCaseHistoryEntries
@@ -1070,7 +1071,7 @@ export async function recordCaseDeletionInSheet(
   if (hasHistoryTab) {
     try {
       const existingRes = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/Case_History!A1:O?majorDimension=ROWS`,
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchGet?ranges=Case_Master!A1:V&ranges=Budget_Master!A1:R&ranges=Case_History!A1:O&majorDimension=ROWS`,
         { headers: { Authorization: `Bearer ${accessToken}` } }
       );
       if (existingRes.ok) {
@@ -2052,7 +2053,11 @@ export async function syncProcurementSpreadsheet(
   cases: ProcurementCase[],
   accessToken: string,
   budgets: BudgetItem[] = [],
-  caseHistory: CaseHistoryEntry[] = []
+  caseHistory: CaseHistoryEntry[] = [],
+  options?: {
+    explicitDeletedCaseCount?: number;
+    explicitDeletedBudgetCount?: number;
+  }
 ): Promise<SheetSyncResult> {
   if (!accessToken) throw new Error('缺少 Google 授權憑證');
   if (!spreadsheetId) throw new Error('缺少 Google Sheet 試算表識別碼');
@@ -2079,13 +2084,30 @@ export async function syncProcurementSpreadsheet(
     const err = await existingHistoryRes.json().catch(() => ({}));
     throw buildSheetsApiError(
       existingHistoryRes.status,
-      `讀取既有 Case_History 失敗，已停止覆寫以免洗掉歷程: ${err.error?.message || existingHistoryRes.statusText}`
+      `讀取既有總控表失敗，已停止覆寫以免洗掉資料: ${err.error?.message || existingHistoryRes.statusText}`
     );
   }
-  const existingHistoryData = await existingHistoryRes.json().catch(() => ({}));
+  const existingData = await existingHistoryRes.json().catch(() => ({}));
+  const existingRanges: Array<{ values?: any[][] }> = existingData.valueRanges || [];
+  const existingCaseRows = Math.max(0, (existingRanges[0]?.values?.length || 0) - 1);
+  const existingBudgetRows = Math.max(0, (existingRanges[1]?.values?.length || 0) - 1);
+  // B-08：clear-all 前護欄。空/驟減本機清單不得清空總控表；
+  // 合法批次刪除由呼叫端傳入 pending-delete 數量證明。
+  assertListShrinkAllowed({
+    label: '採購案件',
+    localCount: cases.length,
+    remoteCount: existingCaseRows,
+    explicitDeleteCount: options?.explicitDeletedCaseCount || 0
+  });
+  assertListShrinkAllowed({
+    label: '預算科目',
+    localCount: budgets.length,
+    remoteCount: existingBudgetRows,
+    explicitDeleteCount: options?.explicitDeletedBudgetCount || 0
+  });
   const caseHistoryValues = buildCaseHistorySheetValues(
     caseHistory,
-    existingHistoryData.values || []
+    existingRanges[2]?.values || []
   );
 
   // 2. 先清空既有資料列，避免刪除案件後舊列殘留

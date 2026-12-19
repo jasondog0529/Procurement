@@ -63,6 +63,10 @@ import {
   isBudgetTombstoned
 } from './deletionTombstones';
 import {
+  assessListShrink,
+  filterPendingDeletedFromSnapshot
+} from './syncGuards';
+import {
   dedupeCaseHistory,
   isDuplicateHistoryEntry,
   parseHistoryTime
@@ -1080,8 +1084,10 @@ async function loadLegacyUserSnapshotIfAny(uid: string): Promise<RepositorySnaps
       sheetUrl: typeof metaData.sheetUrl === 'string' ? metaData.sheetUrl : '',
       lastDriveSyncAt: typeof metaData.lastDriveSyncAt === 'string' ? metaData.lastDriveSyncAt : ''
     };
-  } catch {
-    return null;
+  } catch (err) {
+    throw new Error(
+      `讀取舊版個人工作區資料失敗，已停止以不完整資料繼續同步：${err instanceof Error ? err.message : String(err)}`
+    );
   }
 }
 
@@ -3396,9 +3402,16 @@ export async function startFirestoreWorkspaceSync(
       isReadyForOutgoingDiff = true;
 
       if (deferredPushSnapshot && !disposed) {
-        const pendingSnapshot = deferredPushSnapshot;
         deferredPushSnapshot = null;
-        void runSerializedPush(pendingSnapshot, { allowDeletes: true });
+        // B-08/B-23：deferred 快照是 hydration 前的舊清單，補推時改用
+        // hydration 後最新本機快照，並以最新 pending-delete 過濾，
+        // 避免舊快照覆蓋較新刪除或把已刪項目寫回。
+        const latestSnapshot = filterPendingDeletedFromSnapshot(
+          getLocalSnapshot(),
+          loadPendingDeletedCaseIds(),
+          loadPendingDeletedBudgetIds()
+        );
+        void runSerializedPush(latestSnapshot, { allowDeletes: true });
       }
 
       // 掛載即時雙向監聽器：Workspace_Meta, Budget_Master, Case_Master, Case_Timeline, Payment_Reimbursement, presence, Case_History, Permission_Management
@@ -4477,6 +4490,48 @@ export async function startFirestoreWorkspaceSync(
     const pendingDeletedCaseIds = loadPendingDeletedCaseIds();
     const pendingDirtyBudgetIds = loadPendingDirtyBudgetIds();
     const pendingDeletedBudgetIds = loadPendingDeletedBudgetIds();
+
+    // B-23：任何補推/手動存儲都先以最新 pending-delete 過濾快照，
+    // 已刪項目不得因舊快照仍含該筆而復活。
+    snapshot = filterPendingDeletedFromSnapshot(
+      snapshot,
+      pendingDeletedCaseIds,
+      pendingDeletedBudgetIds
+    );
+
+    // B-08：空/驟減本機清單 fail-closed。未被 pending/explicit delete
+    // 證明的缺少項目不得轉成大量雲端 delete。
+    const caseGuard = assessListShrink({
+      label: '採購案件',
+      localCount: snapshot.cases?.length || 0,
+      remoteCount: cloudCaseFingerprints.size,
+      explicitDeleteCount: new Set([
+        ...pendingDeletedCaseIds,
+        ...(explicitDeleteCaseIds || [])
+      ]).size
+    });
+    const budgetGuard = assessListShrink({
+      label: '預算科目',
+      localCount: snapshot.budgets?.length || 0,
+      remoteCount: cloudBudgetFingerprints.size,
+      explicitDeleteCount: new Set([
+        ...pendingDeletedBudgetIds,
+        ...(explicitDeleteBudgetIds || [])
+      ]).size
+    });
+    const blockedGuard = caseGuard.blocked ? caseGuard : budgetGuard;
+    if (blockedGuard.blocked) {
+      emitDiagnostics({
+        status: 'error',
+        lastError: blockedGuard.reason || '同步護欄已停止寫回'
+      });
+      callbacks.onSyncError(blockedGuard.reason || '同步護欄已停止寫回', false);
+      return {
+        uploadedCases: 0,
+        uploadedBudgets: 0,
+        error: blockedGuard.reason
+      };
+    }
     const ops: SyncWriteOp[] = [];
     const skippedPermissionItems: Array<SkippedPermissionItem & { fpKey: string }> = [];
     const perms = currentAccess.permissions;
@@ -5680,7 +5735,9 @@ export async function startFirestoreWorkspaceSync(
         const [{ initialCases: latestCases, initialBudgets: latestBudgets }, legacyCollections] =
           await Promise.all([
             loadNormalizedWorkspaceState(false),
-            loadLegacyCollectionsData(isAdminRole).catch(() => null)
+            loadLegacyCollectionsData(isAdminRole).catch((err) => {
+              throw new Error(`讀取舊版集合失敗，已停止以不完整資料合併：${err instanceof Error ? err.message : String(err)}`);
+            })
           ]);
 
         const fallbackMerged = mergeMissingLegacyIntoNormalized({
@@ -5779,8 +5836,10 @@ export async function startFirestoreWorkspaceSync(
         const [metaSnap, normalizedState, legacyCollections, legacyUserSnap] = await Promise.all([
           getDocServerFirst(metaRef),
           loadNormalizedWorkspaceState(isAdminRole),
-          loadLegacyCollectionsData(isAdminRole).catch(() => null),
-          isAdminRole ? loadLegacyUserSnapshotIfAny(sanitizeDocId(user.uid)).catch(() => null) : Promise.resolve(null)
+          loadLegacyCollectionsData(isAdminRole).catch((err) => {
+              throw new Error(`讀取舊版集合失敗，已停止以不完整資料合併：${err instanceof Error ? err.message : String(err)}`);
+            }),
+          isAdminRole ? loadLegacyUserSnapshotIfAny(sanitizeDocId(user.uid)) : Promise.resolve(null)
         ]);
         if (disposed) {
           return { cloudCases: 0, cloudBudgets: 0, error: '雲端同步連線已釋放' };

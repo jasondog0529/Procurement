@@ -25,6 +25,7 @@ import {
   parseCaseMasterSheetRows,
   SheetCaseMasterRow
 } from './googleSheetsService';
+import { isUnderSharedRoot } from './syncGuards';
 
 export interface DriveActorInfo {
   displayName?: string;
@@ -215,15 +216,12 @@ export async function findSharedTeamYearFoldersForNonAdmin(
     { headers: { Authorization: `Bearer ${accessToken}` } }
   );
   if (!res.ok) {
-    if (res.status === 401) {
-      const err = await res.json().catch(() => ({}));
-      throw buildDriveApiError(
-        res.status,
-        '搜尋團隊共用年度採購資料夾失敗',
-        err.error?.message || res.statusText
-      );
-    }
-    return [];
+    const err = await res.json().catch(() => ({}));
+    throw buildDriveApiError(
+      res.status,
+      '搜尋團隊共用年度採購資料夾失敗，已停止以空清單判斷不存在',
+      err.error?.message || res.statusText
+    );
   }
   const data = await res.json();
   const preferredEmail = normalizeEmail(preferredOwnerEmail || BOOTSTRAP_ADMIN_EMAIL);
@@ -274,11 +272,8 @@ export async function findSharedTeamRootForNonAdmin(
     { headers: { Authorization: `Bearer ${accessToken}` } }
   );
   if (!res.ok) {
-    if (res.status === 401) {
-      const err = await res.json().catch(() => ({}));
-      throw buildDriveApiError(res.status, '搜尋團隊共用 Google Drive 目錄失敗', err.error?.message || res.statusText);
-    }
-    return null;
+    const err = await res.json().catch(() => ({}));
+    throw buildDriveApiError(res.status, '搜尋團隊共用 Google Drive 目錄失敗，已停止以未綁定狀態猜測', err.error?.message || res.statusText);
   }
   const data = await res.json();
   const candidates: any[] = (data.files || []).filter(
@@ -309,7 +304,7 @@ export async function findSharedTeamRootForNonAdmin(
   const sharedYearFolders = await findSharedTeamYearFoldersForNonAdmin(
     accessToken,
     preferredOwnerEmail
-  ).catch(() => []);
+  );
   const seenParentIds = new Set<string>();
   for (const yf of sharedYearFolders) {
     for (const parentId of yf.parentIds) {
@@ -473,11 +468,8 @@ async function listChildFolders(
     { headers: { Authorization: `Bearer ${accessToken}` } }
   );
   if (!res.ok) {
-    if (res.status === 401) {
-      const err = await res.json().catch(() => ({}));
-      throw buildDriveApiError(res.status, '讀取 Google Drive 子資料夾失敗', err.error?.message || res.statusText);
-    }
-    return [];
+    const err = await res.json().catch(() => ({}));
+    throw buildDriveApiError(res.status, '讀取 Google Drive 子資料夾失敗，已停止以空清單判斷不存在', err.error?.message || res.statusText);
   }
   const data = await res.json();
   return (data.files || []).map((f: any) => ({
@@ -753,48 +745,16 @@ export async function findSharedProcurementSpreadsheet(
 
   // 若非管理員且尚未指定 sharedRootFolderId，嘗試從 sharedWithMe 探索管理員共用總目錄
   if (!resolvedRootId && options?.requireSharedTeamRoot) {
-    const sharedRoot = await findSharedTeamRootForNonAdmin(accessToken).catch(() => null);
+    const sharedRoot = await findSharedTeamRootForNonAdmin(accessToken);
     if (sharedRoot?.id) {
       resolvedRootId = sharedRoot.id;
     }
   }
 
-  // 若未指定 sharedRootFolderId（且非強制僅用共用 Root），唯讀尋找「📁 採購管理總目錄」根資料夾
-  if (!resolvedRootId && !options?.requireSharedTeamRoot) {
-    const qRoot = `mimeType = 'application/vnd.google-apps.folder' and name contains '採購管理總目錄' and trashed = false`;
-    const rootRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qRoot)}&orderBy=createdTime asc&pageSize=10&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,webViewLink)`,
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
-    if (rootRes.status === 401) {
-      const err = await rootRes.json().catch(() => ({}));
-      throw buildDriveApiError(
-        rootRes.status,
-        '搜尋採購管理總目錄失敗',
-        err.error?.message || rootRes.statusText
-      );
-    }
-    if (rootRes.ok) {
-      const rootData = await rootRes.json();
-      const candidateRoots: Array<{ id: string; name: string }> = rootData.files || [];
-      for (const candidate of candidateRoots) {
-        const children = await listChildFolders(candidate.id, accessToken).catch(() => []);
-        const dbChild = children.find((f) => isSystemDatabaseFolderName(f.name));
-        if (dbChild) {
-          resolvedRootId = candidate.id;
-          resolvedDbFolderId = dbChild.id;
-          break;
-        }
-      }
-      if (!resolvedRootId && candidateRoots[0]?.id) {
-        resolvedRootId = candidateRoots[0].id;
-      }
-    }
-  }
-
+  // B-16：無已知共用根時不以名稱全雲端搜同名總目錄，避免誤綁個人鏡像/舊樹。
   if (resolvedRootId) {
     if (!resolvedDbFolderId) {
-      const rootChildren = await listChildFolders(resolvedRootId, accessToken).catch(() => []);
+      const rootChildren = await listChildFolders(resolvedRootId, accessToken);
       resolvedDbFolderId = rootChildren.find((f) => isSystemDatabaseFolderName(f.name))?.id;
     }
     if (resolvedDbFolderId) {
@@ -803,9 +763,9 @@ export async function findSharedProcurementSpreadsheet(
         `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qDb)}&orderBy=modifiedTime desc&pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,webViewLink)`,
         { headers: { Authorization: `Bearer ${accessToken}` } }
       );
-      if (dbRes.status === 401) {
+      if (!dbRes.ok) {
         const err = await dbRes.json().catch(() => ({}));
-        throw buildDriveApiError(dbRes.status, '搜尋總控 Google Sheet 失敗', err.error?.message || dbRes.statusText);
+        throw buildDriveApiError(dbRes.status, '搜尋共用根內總控 Google Sheet 失敗，已停止以空結果猜測', err.error?.message || dbRes.statusText);
       }
       if (dbRes.ok) {
         const dbData = await dbRes.json();
@@ -818,10 +778,12 @@ export async function findSharedProcurementSpreadsheet(
         `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qShared)}&orderBy=modifiedTime desc&pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,webViewLink)`,
         { headers: { Authorization: `Bearer ${accessToken}` } }
       );
-      if (sharedRes.ok) {
-        const sharedData = await sharedRes.json();
-        sheetFile = sharedData.files?.[0];
+      if (!sharedRes.ok) {
+        const err = await sharedRes.json().catch(() => ({}));
+        throw buildDriveApiError(sharedRes.status, '搜尋共用根內總控 Google Sheet 失敗，已停止以空結果猜測', err.error?.message || sharedRes.statusText);
       }
+      const sharedData = await sharedRes.json();
+      sheetFile = sharedData.files?.[0];
     }
   }
 
@@ -831,7 +793,11 @@ export async function findSharedProcurementSpreadsheet(
       `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qSharedSheet)}&orderBy=modifiedTime desc&pageSize=10&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,webViewLink,owners(me,emailAddress))`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
-    if (sharedSheetRes.ok) {
+    if (!sharedSheetRes.ok) {
+      const err = await sharedSheetRes.json().catch(() => ({}));
+      throw buildDriveApiError(sharedSheetRes.status, '搜尋共用總控 Google Sheet 失敗，已停止以空結果猜測', err.error?.message || sharedSheetRes.statusText);
+    }
+    {
       const sharedSheetData = await sharedSheetRes.json();
       const nonSelfSheets = (sharedSheetData.files || []).filter(
         (f: any) => !Array.isArray(f.owners) || !f.owners.some((o: any) => o.me === true)
@@ -840,22 +806,7 @@ export async function findSharedProcurementSpreadsheet(
     }
   }
 
-  if (!sheetFile?.id && !options?.requireSharedTeamRoot) {
-    const q = `mimeType = 'application/vnd.google-apps.spreadsheet' and name contains '採購預算核銷總控庫' and trashed = false`;
-    const searchRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=modifiedTime desc&pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,webViewLink)`,
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
-    if (searchRes.status === 401) {
-      const err = await searchRes.json().catch(() => ({}));
-      throw buildDriveApiError(searchRes.status, '搜尋總控 Google Sheet 失敗', err.error?.message || searchRes.statusText);
-    }
-    if (searchRes.ok) {
-      const searchData = await searchRes.json();
-      sheetFile = searchData.files?.[0];
-    }
-  }
-
+  // B-16：找不到共用根內總控表就回 null，不退全雲端名稱搜尋。
   if (!sheetFile?.id) return null;
   const spreadsheetId = sheetFile.id;
   return {
@@ -1934,7 +1885,10 @@ async function listCaseChildFolders(
       headers: { Authorization: `Bearer ${accessToken}` }
     }
   );
-  if (!res.ok) return [];
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw buildDriveApiError(res.status, '讀取案件子資料夾失敗，已停止以空清單判斷不存在', err.error?.message || res.statusText);
+  }
   const data = await res.json();
   return (data.files || []).map((f: any) => ({
     id: f.id,
@@ -2038,7 +1992,10 @@ async function listFilesInFolderId(
       headers: { Authorization: `Bearer ${accessToken}` }
     }
   );
-  if (!filesRes.ok) return [];
+  if (!filesRes.ok) {
+    const err = await filesRes.json().catch(() => ({}));
+    throw buildDriveApiError(filesRes.status, '讀取 Drive 階段檔案失敗，已停止以空清單判斷節點未完成', err.error?.message || filesRes.statusText);
+  }
   const filesData = await filesRes.json();
   return (filesData.files || []).map((f: any) => ({
     id: f.id,
@@ -2145,7 +2102,12 @@ export function matchesCaseFolderName(
 }
 
 /**
- * 自動尋找指定採購案在 Google Drive「📁 採購管理總目錄」下或全雲端對應的案件資料夾（不主動建立資料夾）。
+ * B-16 strict Shared-First：只在已知共用根（或 sharedWithMe 探索到的
+ * 管理員共用根/年度夾）內尋找案件資料夾。
+ * - 已綁定夾先驗 ancestry（最多 2 次額外 Drive API：案件夾本身含 parents，
+ *   必要時再讀父層年度夾 parents），不在共用根下就忽略綁定、回根內重搜。
+ * - 不以名稱全雲端搜同名總目錄/案件夾，不拿個人鏡像/舊樹充數。
+ * - 無共用根且探索不到：回 null 明確未綁定，不靜默猜測。
  */
 export async function findProcurementCaseFolder(
   caseNumber: string,
@@ -2156,80 +2118,79 @@ export async function findProcurementCaseFolder(
   options?: { requireSharedTeamRoot?: boolean }
 ): Promise<{ id: string; name: string; url: string } | null> {
   if (!accessToken) return null;
+  const knownRootId = sharedRootFolderId?.trim() || '';
 
-  // 1. 若案件已紀錄 driveRootFolderId，先確認該資料夾仍存在且未丟進垃圾桶
   if (existingFolderId) {
     const checkRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(existingFolderId)}?fields=id,name,webViewLink,trashed&supportsAllDrives=true`,
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(existingFolderId)}?fields=id,name,webViewLink,trashed,parents&supportsAllDrives=true`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
-    if (checkRes.ok) {
-      const f = await checkRes.json();
-      if (!f.trashed) {
-        return {
-          id: f.id,
-          name: f.name,
-          url: f.webViewLink || `https://drive.google.com/drive/folders/${f.id}`
-        };
+    if (!checkRes.ok) {
+      const err = await checkRes.json().catch(() => ({}));
+      throw buildDriveApiError(
+        checkRes.status,
+        '驗證已綁定案件 Drive 資料夾失敗，已停止以未驗證綁定繼續',
+        err.error?.message || checkRes.statusText
+      );
+    }
+    const f = await checkRes.json();
+    if (!f.trashed) {
+      if (!knownRootId) {
+        // 無已知共用根時不信任既有綁定指向何處；交由下方 sharedWithMe
+        // 探索決定，探索不到就回 null 明確未綁定。
+      } else {
+        const parentChain: string[] = Array.isArray(f.parents) ? [...f.parents] : [];
+        if (!parentChain.includes(knownRootId) && parentChain[0]) {
+          const parentRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(parentChain[0])}?fields=id,parents,trashed&supportsAllDrives=true`,
+            { headers: { Authorization: `Bearer ${accessToken}` } }
+          );
+          if (!parentRes.ok) {
+            const err = await parentRes.json().catch(() => ({}));
+            throw buildDriveApiError(
+              parentRes.status,
+              '驗證案件資料夾父層失敗，已停止以未驗證綁定繼續',
+              err.error?.message || parentRes.statusText
+            );
+          }
+          const parent = await parentRes.json();
+          if (!parent.trashed && Array.isArray(parent.parents)) {
+            parentChain.push(...parent.parents);
+          }
+        }
+        if (isUnderSharedRoot(f.id, parentChain, knownRootId)) {
+          return {
+            id: f.id,
+            name: f.name,
+            url: f.webViewLink || `https://drive.google.com/drive/folders/${f.id}`
+          };
+        }
+        // 綁定落在個人鏡像/舊樹/封存樹：忽略，改在共用根內重搜。
       }
     }
   }
 
-  // 2. 尋找「📁 採購管理總目錄」（團隊非管理員嚴格鎖定管理員共用總目錄或共用年度採購案資料夾，絕不掃描個人硬碟）
   const candidateRoots: Array<{ id: string; name: string }> = [];
-  if (sharedRootFolderId?.trim()) {
-    candidateRoots.push({ id: sharedRootFolderId.trim(), name: '📁 採購管理總目錄' });
-  } else if (options?.requireSharedTeamRoot) {
-    const discoveredRoot = await findSharedTeamRootForNonAdmin(accessToken).catch(() => null);
+  if (knownRootId) {
+    candidateRoots.push({ id: knownRootId, name: '📁 採購管理總目錄' });
+  } else {
+    const discoveredRoot = await findSharedTeamRootForNonAdmin(accessToken);
     if (discoveredRoot?.id) {
       candidateRoots.push({ id: discoveredRoot.id, name: '📁 採購管理總目錄' });
     }
   }
 
-  if (!options?.requireSharedTeamRoot) {
-    const rootQuery = `mimeType = 'application/vnd.google-apps.folder' and (name = '📁 採購管理總目錄' or name = '採購管理總目錄') and trashed = false`;
-    const rootRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(rootQuery)}&pageSize=20&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,parents)`,
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
-
-    if (rootRes.ok) {
-      const rootData = await rootRes.json();
-      const seenIds = new Set(candidateRoots.map((r) => r.id));
-      for (const rf of rootData.files || []) {
-        if (rf.id && !seenIds.has(rf.id)) {
-          seenIds.add(rf.id);
-          candidateRoots.push({ id: rf.id, name: rf.name });
-        }
-      }
-    }
-  }
-
   for (const rootFolder of candidateRoots) {
-    let rootChildren: DriveListedFolder[] = [];
-    try {
-      rootChildren = await listCaseChildFolders(rootFolder.id, accessToken);
-    } catch (err: any) {
-      if (options?.requireSharedTeamRoot && !String(err?.message || '').includes('GOOGLE_AUTH_EXPIRED')) {
-        continue;
-      }
-      throw err;
-    }
-
-    // 2a. 案件資料夾直接位於總目錄下（未經年度子夾）
+    const rootChildren = await listCaseChildFolders(rootFolder.id, accessToken);
     const directMatch = rootChildren.find((f) =>
       matchesCaseFolderName(f.name, caseNumber, caseName)
     );
     if (directMatch) {
-      return {
-        id: directMatch.id,
-        name: directMatch.name,
-        url: directMatch.webViewLink
-      };
+      return { id: directMatch.id, name: directMatch.name, url: directMatch.webViewLink };
     }
-
-    // 2b. 案件資料夾位於年度子資料夾內（例如 116年度採購案 / 2026年度採購案）
-    const yearCandidates = rootChildren.filter((f) => !extractStageNumberFromFolderName(f.name));
+    const yearCandidates = rootChildren.filter(
+      (f) => !extractStageNumberFromFolderName(f.name)
+    );
     const nestedLists = await Promise.all(
       yearCandidates.map((yf) => listCaseChildFolders(yf.id, accessToken))
     );
@@ -2238,66 +2199,21 @@ export async function findProcurementCaseFolder(
         matchesCaseFolderName(f.name, caseNumber, caseName)
       );
       if (matched) {
-        return {
-          id: matched.id,
-          name: matched.name,
-          url: matched.webViewLink
-        };
+        return { id: matched.id, name: matched.name, url: matched.webViewLink };
       }
     }
   }
 
-  if (options?.requireSharedTeamRoot) {
-    // 2c. 若管理員僅共用「📁 116年度採購案」等年度資料夾（未直接共用總目錄），從與我共用年度資料夾中查找
-    const sharedYearFolders = await findSharedTeamYearFoldersForNonAdmin(accessToken).catch(
-      () => []
-    );
+  if (candidateRoots.length === 0) {
+    const sharedYearFolders = await findSharedTeamYearFoldersForNonAdmin(accessToken);
     for (const yf of sharedYearFolders) {
-      const children = await listCaseChildFolders(yf.id, accessToken).catch(() => []);
-      const matched = children.find((f) => matchesCaseFolderName(f.name, caseNumber, caseName));
+      const children = await listCaseChildFolders(yf.id, accessToken);
+      const matched = children.find((f) =>
+        matchesCaseFolderName(f.name, caseNumber, caseName)
+      );
       if (matched) {
-        return {
-          id: matched.id,
-          name: matched.name,
-          url: matched.webViewLink
-        };
+        return { id: matched.id, name: matched.name, url: matched.webViewLink };
       }
-    }
-    return null;
-  }
-
-  // 3. 全雲端硬碟備援搜尋（僅管理員模式使用，處理手動建立於其他路徑之案件資料夾）
-  const candidateQueries: string[] = [];
-  if (caseNumber.trim()) {
-    const escapedNo = caseNumber.trim().replace(/'/g, "\\'");
-    candidateQueries.push(
-      `mimeType = 'application/vnd.google-apps.folder' and trashed = false and name contains '${escapedNo}'`
-    );
-  }
-  const trimmedName = (caseName || '').trim();
-  if (trimmedName.length >= 6) {
-    const head = trimmedName.slice(0, Math.min(10, trimmedName.length)).replace(/'/g, "\\'");
-    candidateQueries.push(
-      `mimeType = 'application/vnd.google-apps.folder' and trashed = false and name contains '${head}'`
-    );
-  }
-
-  for (const q of candidateQueries) {
-    const res = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&pageSize=50&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,webViewLink)`,
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
-    if (!res.ok) continue;
-    const data = await res.json();
-    const matched = (data.files || []).find((f: any) =>
-      matchesCaseFolderName(f.name, caseNumber, caseName)
-    );
-    if (matched) {
-      return {
-        id: matched.id,
-        name: matched.name,
-        url: matched.webViewLink || `https://drive.google.com/drive/folders/${matched.id}`
-      };
     }
   }
 
@@ -3391,14 +3307,14 @@ export async function recoverCasesFromDrive(
     ? await findSharedTeamYearFoldersForNonAdmin(
         accessToken,
         options?.sharedDriveOwnerEmail
-      ).catch(() => [])
+      )
     : [];
 
   if (options?.requireSharedTeamRoot && !effectiveSharedRootId) {
     const discoveredShared = await findSharedTeamRootForNonAdmin(
       accessToken,
       options?.sharedDriveOwnerEmail
-    ).catch(() => null);
+    );
     if (discoveredShared?.id) {
       effectiveSharedRootId = discoveredShared.id;
       discoveredRootFolderUrl = discoveredShared.url;
@@ -3444,24 +3360,11 @@ export async function recoverCasesFromDrive(
       effectiveSharedRootId = undefined;
     }
   } else if (!options?.requireSharedTeamRoot) {
-    const rootQuery = `mimeType = 'application/vnd.google-apps.folder' and (name = '📁 採購管理總目錄' or name = '採購管理總目錄') and trashed = false`;
-    const rootRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(rootQuery)}&pageSize=20&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name)`,
-      { headers: { Authorization: `Bearer ${accessToken}` } }
+    // B-16：無已知共用根時不以名稱全雲端搜同名總目錄；
+    // 明確停下，避免掃到個人鏡像/舊樹/封存樹。
+    throw new Error(
+      'SHARED_DRIVE_NOT_CONFIGURED: 尚未綁定團隊共用「📁 採購管理總目錄」，已停止 Drive 救援掃描，未寫入任何資料。請先於權限管理綁定共用根後再試。'
     );
-    if (!rootRes.ok) {
-      const err = await rootRes.json().catch(() => ({}));
-      throw buildDriveApiError(
-        rootRes.status,
-        '掃描 Google Drive 目錄失敗',
-        err.error?.message || rootRes.statusText
-      );
-    }
-
-    const rootData = await rootRes.json();
-    for (const rf of rootData.files || []) {
-      rootFolders.push(rf);
-    }
   }
 
   const discoveredFolders = new Map<
@@ -3507,7 +3410,7 @@ export async function recoverCasesFromDrive(
     const sharedNested = await Promise.all(
       unscannedYearFolders.map(async (yf) => ({
         yearName: yf.name,
-        children: await listCaseChildFolders(yf.id, accessToken).catch(() => [])
+        children: await listCaseChildFolders(yf.id, accessToken)
       }))
     );
     for (const group of sharedNested) {
@@ -4247,7 +4150,10 @@ export async function consolidateDriveYearFolders(
       `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(`'${parentId}' in parents and trashed = false`)}&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,mimeType,parents,webViewLink)`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
-    if (!res.ok) return [] as Array<{ id: string; name: string; mimeType: string; parents?: string[]; webViewLink?: string }>;
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw buildDriveApiError(res.status, '讀取 Drive 子項目失敗，已停止整併以免誤判空資料夾', err.error?.message || res.statusText);
+    }
     const data = await res.json();
     return Array.isArray(data.files) ? data.files : [];
   };
@@ -4521,11 +4427,8 @@ async function listPersonalOwnedRootItems(
     { headers: { Authorization: `Bearer ${accessToken}` } }
   );
   if (!res.ok) {
-    if (res.status === 401) {
-      const err = await res.json().catch(() => ({}));
-      throw buildDriveApiError(res.status, '讀取個人雲端硬碟目錄失敗', err.error?.message || res.statusText);
-    }
-    return [];
+    const err = await res.json().catch(() => ({}));
+    throw buildDriveApiError(res.status, '讀取個人雲端硬碟目錄失敗，已停止以空清單整理或鏡像', err.error?.message || res.statusText);
   }
   const data = await res.json();
   return (data.files || []).map((f: any) => ({

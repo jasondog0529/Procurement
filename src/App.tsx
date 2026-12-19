@@ -124,6 +124,7 @@ import {
   recordCaseDeletionInSheet,
   syncProcurementSpreadsheet
 } from './services/googleSheetsService';
+import { filterPendingDeletedFromSnapshot } from './services/syncGuards';
 import { syncCaseToCalendar } from './services/googleCalendarService';
 import {
   collectDeletedBudgetTombstoneKeys,
@@ -643,7 +644,11 @@ export default function App() {
           workingCases,
           activeToken,
           workingBudgets,
-          latestSnapshotRef.current.caseHistory
+          latestSnapshotRef.current.caseHistory,
+          {
+            explicitDeletedCaseCount: loadPendingDeletedCaseIds().size,
+            explicitDeletedBudgetCount: loadPendingDeletedBudgetIds().size
+          }
         );
         if (syncRes.spreadsheetUrl && syncRes.spreadsheetUrl !== latestSnapshotRef.current.sheetUrl) {
           prevMetaSyncRef.current = {
@@ -740,17 +745,32 @@ export default function App() {
               dirtyIds: reconciled.modifiedCaseIds
             });
           }
-        } catch {
-          // Fallback silently to direct push if read-before-write encounters a transient error
+        } catch (readErr: any) {
+          // B-24：Sheet 讀回失敗不得靜默直推覆寫；停下並明確回報，
+          // 本次未寫入總控表，避免以不完整本機清單清空 Sheet。
+          return {
+            ok: false,
+            error: `讀取總控 Google Sheet 失敗，已停止覆寫（本次未寫入）：${readErr?.message || readErr}`
+          };
         }
 
-        const snap = latestSnapshotRef.current;
+        // B-23：手動存儲模式刪除只停本機時，Sheet 同步也必須尊重
+        // 最新 pending-delete，不得把已刪案件/預算寫回總控表。
+        const snap = filterPendingDeletedFromSnapshot(
+          latestSnapshotRef.current,
+          loadPendingDeletedCaseIds(),
+          loadPendingDeletedBudgetIds()
+        );
         const syncRes = await syncProcurementSpreadsheet(
           targetSheetId,
           snap.cases,
           activeToken,
           snap.budgets,
-          snap.caseHistory
+          snap.caseHistory,
+          {
+            explicitDeletedCaseCount: loadPendingDeletedCaseIds().size,
+            explicitDeletedBudgetCount: loadPendingDeletedBudgetIds().size
+          }
         );
         if (syncRes.spreadsheetUrl && syncRes.spreadsheetUrl !== snap.sheetUrl) {
           prevMetaSyncRef.current = {
@@ -803,7 +823,7 @@ export default function App() {
               'error'
             );
           } else {
-            console.warn('背景同步總控 Google Sheet 失敗:', result.error);
+            showToast(`背景同步總控 Google Sheet 已停止：${result.error}。本次未覆寫總控表，請確認網路/授權後再存儲。`, 'error');
           }
         }
       });
@@ -1829,7 +1849,7 @@ export default function App() {
             const sharedYears = await findSharedTeamYearFoldersForNonAdmin(
               cachedToken,
               config?.sharedDriveOwnerEmail
-            ).catch(() => []);
+            );
             if (sharedYears.length > 0 || options?.allowSharedYearDiscovery) {
               return {
                 ok: true,
@@ -3259,7 +3279,7 @@ export default function App() {
                   onlyIfPersonalRootExists: false,
                   excludeRootId: driveTarget.sharedRootId
                 }).catch((mirrorErr) => {
-                  console.warn('個人 Drive 備份鏡像略過:', mirrorErr);
+                  showToast(`共用資料已寫入，但個人 Drive 備份鏡像失敗：${mirrorErr?.message || mirrorErr}。共用正本不受影響，請稍後重跑個人備份。`, 'error');
                 });
               }
 
@@ -3895,7 +3915,7 @@ export default function App() {
             onlyIfPersonalRootExists: false,
             excludeRootId: driveTarget.sharedRootId
           }).catch((mirrorErr) => {
-            console.warn('個人 Drive 備份鏡像寫入略過:', mirrorErr);
+            showToast(`共用資料已寫入，但個人 Drive 備份鏡像失敗：${mirrorErr?.message || mirrorErr}。共用正本不受影響，請稍後重跑個人備份。`, 'error');
           });
         }
 
@@ -4415,7 +4435,7 @@ export default function App() {
                   excludeRootId: driveTarget.sharedRootId
                 }
               ).catch((mirrorErr) => {
-                console.warn('個人 Drive 備份鏡像略過:', mirrorErr);
+                showToast(`共用資料已寫入，但個人 Drive 備份鏡像失敗：${mirrorErr?.message || mirrorErr}。共用正本不受影響，請稍後重跑個人備份。`, 'error');
               });
             }
             showToast('Google Drive 共用採購資料夾結構建立成功，並已同步總控表與個人備份！', 'success', {
@@ -4503,12 +4523,21 @@ export default function App() {
           let wasUpdatedInPlace = false;
 
           if (targetId) {
+            const filteredExport = filterPendingDeletedFromSnapshot(
+              { cases, budgets },
+              loadPendingDeletedCaseIds(),
+              loadPendingDeletedBudgetIds()
+            );
             const syncRes = await syncProcurementSpreadsheet(
               targetId,
-              cases,
+              filteredExport.cases,
               activeToken,
-              budgets,
-              caseHistory
+              filteredExport.budgets,
+              caseHistory,
+              {
+                explicitDeletedCaseCount: loadPendingDeletedCaseIds().size,
+                explicitDeletedBudgetCount: loadPendingDeletedBudgetIds().size
+              }
             );
             targetId = syncRes.spreadsheetId;
             targetUrl = syncRes.spreadsheetUrl;
