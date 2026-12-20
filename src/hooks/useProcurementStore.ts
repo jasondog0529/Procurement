@@ -263,17 +263,10 @@ export function useProcurementStore(repository: IDataRepository) {
 
   const saveCase = (newOrUpdatedCase: ProcurementCase) => {
     const existingCase = cases.find((c) => c.id === newOrUpdatedCase.id);
+    // 新增歷程單一 producer（2026-12-20）：created 歷程只由 App.handleSaveCase
+    // 寫入（帶登入 operator email）；store 層不再重複寫一筆「本機承辦人」。
     if (!existingCase) {
-      recordHistory(
-        buildHistoryEntry(
-          newOrUpdatedCase,
-          'created',
-          `新建採購案，預算 NT$ ${newOrUpdatedCase.budgetAmount.toLocaleString()}` +
-            (newOrUpdatedCase.assignedToName
-              ? `，承辦人 ${newOrUpdatedCase.assignedToName}`
-              : '')
-        )
-      );
+      // no-op: created history handled by caller
     } else {
       const changes: string[] = [];
       if (existingCase.budgetAmount !== newOrUpdatedCase.budgetAmount) {

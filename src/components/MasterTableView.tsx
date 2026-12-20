@@ -1439,7 +1439,7 @@ export const MasterTableView: React.FC<MasterTableViewProps> = ({
                           {canDeleteCase && (
                             <button
                               type="button"
-                              onClick={() => onDeleteCase(c.id)}
+                              onClick={(e) => { e.stopPropagation(); onDeleteCase(c.id); }}
                               className="p-1.5 text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-lg"
                               title="刪除採購案"
                             >
@@ -1565,7 +1565,7 @@ export const MasterTableView: React.FC<MasterTableViewProps> = ({
                       {canDeleteCase && (
                         <button
                           type="button"
-                          onClick={() => onDeleteCase(c.id)}
+                          onClick={(e) => { e.stopPropagation(); onDeleteCase(c.id); }}
                           className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg"
                           aria-label="刪除"
                         >

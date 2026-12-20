@@ -3,7 +3,7 @@
  * @description 通用高風險／Google Workspace 寫入前強制確認對話框元件。
  * 確保任何雲端硬碟建立、試算表匯出、日曆寫入或資料刪除動作前，皆會顯示明確操作清單並由使用者確認後才執行。
  */
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { AlertTriangle, CheckCircle, Info, X } from 'lucide-react';
 
 interface ConfirmActionModalProps {
@@ -31,11 +31,53 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   onConfirm,
   onClose,
 }) => {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
+
+  // 防誤刪護欄（2026-12-20 事件）：確認框開啟時預設 focus 取消鈕、
+  // Tab 只在框內循環、Escape 取消，避免鍵盤觸發背後卡片的刪除按鈕，
+  // 也避免 Enter 直接確認破壞性操作。
+  useEffect(() => {
+    if (!isOpen) return;
+    cancelRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!isLoading) onClose();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const root = dialogRef.current;
+      if (!root) return;
+      const focusables = Array.from(
+        root.querySelectorAll<HTMLElement>('button:not([disabled])')
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (e.shiftKey && (active === first || !root.contains(active))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (active === last || !root.contains(active))) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
+  }, [isOpen, isLoading, onClose]);
+
   if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
-      <div 
+      <div
+        ref={dialogRef}
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={title}
         className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-100 overflow-hidden transform transition-all"
         onClick={(e) => e.stopPropagation()}
       >
@@ -82,6 +124,7 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
 
         <div className="bg-slate-50/80 px-6 py-4 flex items-center justify-end gap-3 border-t border-slate-100">
           <button
+            ref={cancelRef}
             type="button"
             disabled={isLoading}
             onClick={onClose}

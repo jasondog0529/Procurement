@@ -26,6 +26,7 @@ import {
 import { normalizeEmail } from './permissions';
 import {
   collectDeletedBudgetTombstoneKeys,
+  collectDeletedCaseTombstoneKeys,
   isBudgetTombstoned
 } from './deletionTombstones';
 import { assertListShrinkAllowed } from './syncGuards';
@@ -1562,18 +1563,30 @@ function mergeDuplicateCaseGroup(group: ProcurementCase[]): ProcurementCase {
         base.caseNumber
     ) || base.caseNumber;
 
-  const bestCaseName =
-    sortedByPriority
-      .map((c) => c.caseName?.trim() || '')
-      .filter((name) => Boolean(name) && normalizeSheetCaseKey(name) !== normalizeSheetCaseKey(normalizedCaseNumber))
-      .sort((a, b) => b.length - a.length)[0] ||
-    base.caseName ||
-    normalizedCaseNumber;
+  // 身分欄位同源 base（2026-12-20 防誤刪批）：案名/金額不得跨案拼湊，
+  // 只有 base 本身是 placeholder（案名空或等於案號）時才借用其他候選。
+  const baseIsPlaceholderName =
+    !base.caseName?.trim() ||
+    normalizeSheetCaseKey(base.caseName) === normalizeSheetCaseKey(normalizedCaseNumber);
+  const bestCaseName = baseIsPlaceholderName
+    ? sortedByPriority
+        .map((c) => c.caseName?.trim() || '')
+        .filter((name) => Boolean(name) && normalizeSheetCaseKey(name) !== normalizeSheetCaseKey(normalizedCaseNumber))
+        .sort((a, b) => b.length - a.length)[0] ||
+      base.caseName ||
+      normalizedCaseNumber
+    : base.caseName;
 
-  const budgetCandidate = sortedByPriority.find((c) => (c.budgetAmount || 0) > 0) || base;
+  const budgetCandidate =
+    (base.budgetAmount || 0) > 0
+      ? base
+      : sortedByPriority.find((c) => (c.budgetAmount || 0) > 0) || base;
   const linkedBudgetCandidate = sortedByPriority.find((c) => Boolean(c.budgetItemId));
   const budgetCodeCandidate = sortedByPriority.find((c) => Boolean(c.budgetCode?.trim()));
-  const awardCandidate = sortedByPriority.find((c) => typeof c.awardAmount === 'number');
+  const awardCandidate =
+    typeof base.awardAmount === 'number'
+      ? base
+      : sortedByPriority.find((c) => typeof c.awardAmount === 'number');
   const folderCandidate = sortedByPriority.find((c) => Boolean(c.driveRootFolderId));
   const sheetCandidate = sortedByPriority.find((c) => Boolean(c.spreadsheetId));
   const contractorCandidate = sortedByPriority.find((c) => Boolean(c.contractorName?.trim()));
@@ -1642,9 +1655,7 @@ function mergeDuplicateCaseGroup(group: ProcurementCase[]): ProcurementCase {
 
   return recalculateCase({
     ...base,
-    fiscalYear:
-      sortedByPriority.find((c) => c.fiscalYear && c.fiscalYear >= 90 && c.fiscalYear <= 250)
-        ?.fiscalYear || base.fiscalYear,
+    fiscalYear: base.fiscalYear,
     caseNumber: normalizedCaseNumber,
     caseName: bestCaseName,
     budgetAmount: resolvedBudgetAmount,
@@ -1696,21 +1707,47 @@ export function deduplicateDateCoercedCases(cases: ProcurementCase[]): {
   mergedCount: number;
   removedDuplicateIds: string[];
   updatedSurvivingIds: string[];
+  folderConflictWarnings: string[];
 } {
   if (!cases || cases.length === 0) {
-    return { cases: [], mergedCount: 0, removedDuplicateIds: [], updatedSurvivingIds: [] };
+    return {
+      cases: [],
+      mergedCount: 0,
+      removedDuplicateIds: [],
+      updatedSurvivingIds: [],
+      folderConflictWarnings: []
+    };
   }
+
+  const isPlaceholderCase = (c: ProcurementCase): boolean =>
+    !c.caseName?.trim() ||
+    normalizeSheetCaseKey(c.caseName) === normalizeSheetCaseKey(c.caseNumber) ||
+    isAutoRecoveredPlaceholderMemo(c.memo);
 
   const groupIndexByKey = new Map<string, number>();
   const groupIndexByFolder = new Map<string, number>();
   const groups: ProcurementCase[][] = [];
+  const folderConflictWarnings: string[] = [];
 
   for (const c of cases) {
     const key = normalizeSheetCaseKey(c.caseNumber);
     const folderId = c.driveRootFolderId?.trim() || '';
     let matchedIdx = key ? groupIndexByKey.get(key) : undefined;
     if (matchedIdx === undefined && folderId) {
-      matchedIdx = groupIndexByFolder.get(folderId);
+      const folderIdx = groupIndexByFolder.get(folderId);
+      if (folderIdx !== undefined) {
+        // 防誤刪護欄：只靠 folderId 相同不得跨案號合併。
+        // 僅在案號正規化相同（上方 key 已處理）或任一筆為 placeholder 時才合併；
+        // 跨案號同 folderId 保留兩卡並警告，避免靜默吞案。
+        const representative = groups[folderIdx][0];
+        if (isPlaceholderCase(c) || isPlaceholderCase(representative)) {
+          matchedIdx = folderIdx;
+        } else {
+          folderConflictWarnings.push(
+            `案件 ${representative.caseNumber} 與 ${c.caseNumber} 綁定同一 Drive 資料夾（…${folderId.slice(-4)}），已保留兩案未合併，請確認資料夾綁定。`
+          );
+        }
+      }
     }
     if (matchedIdx === undefined) {
       matchedIdx = groups.length;
@@ -1758,7 +1795,8 @@ export function deduplicateDateCoercedCases(cases: ProcurementCase[]): {
     cases: nextCases,
     mergedCount: removedDuplicateIds.length,
     removedDuplicateIds,
-    updatedSurvivingIds
+    updatedSurvivingIds,
+    folderConflictWarnings
   };
 }
 
@@ -1825,27 +1863,15 @@ export function reconcileSheetCaseMasterWithAppCases(params: {
     );
   };
 
-  // 2. Build app-side deletion keys chronologically from Case_History, preserving active Case_Master rows
-  const activeMasterRowKeys = new Set<string>(
-    sheetSnapshot.caseMasterRows
-      .map((r) => normalizeSheetCaseKey(r.caseNumber))
-      .filter(Boolean)
-  );
+  // 2. 案件 tombstone（2026-12-20 誤刪事件）：比照預算 B-05，
+  // Case_History 最後生命週期事件為 deleted 且其後無 created 者，
+  // 不得由 Sheet 舊列加回。移除舊 activeMasterRowKeys 豁免——
+  // 刪除剛發生、Sheet 尚未整表覆寫時舊列還在，正是草稿復活的入口。
   const explicitDeletedSet =
     sheetSnapshot.explicitDeletedCaseNumbers || sheetSnapshot.deletedCaseNumbers;
-  const lastHistoryAction = new Map<string, CaseHistoryEntry['action']>();
-  const sortedHistory = [...caseHistory].sort(
-    (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime()
-  );
-  for (const h of sortedHistory) {
-    const key = normalizeSheetCaseKey(h.caseNumber);
-    if (key) lastHistoryAction.set(key, h.action);
-  }
   const blockedDeletedKeys = new Set<string>(explicitDeletedSet);
-  for (const [k, act] of lastHistoryAction.entries()) {
-    if (act === 'deleted' && !activeMasterRowKeys.has(k)) {
-      blockedDeletedKeys.add(k);
-    }
+  for (const key of collectDeletedCaseTombstoneKeys(caseHistory)) {
+    blockedDeletedKeys.add(key);
   }
 
   const dedupedInitial = deduplicateDateCoercedCases(currentCases);
@@ -1966,11 +1992,19 @@ export function reconcileSheetCaseMasterWithAppCases(params: {
       continue;
     }
 
-    // Skip cases known to be deleted in Case_History unless an active Sheet row isn't marked deleted in history
+    // 已刪除案件不得由 Sheet 舊列復活（tombstone，見上方說明）。
     if (blockedDeletedKeys.has(key)) continue;
 
     const newId = makeDeterministicSheetCaseId(row.caseNumber);
-    if (deletedCaseIds?.has(newId)) continue;
+    // pending-delete 比對涵蓋 deterministic id 與原 id 形式（case-{案號}），
+    // 原 id 對不上正是 2026-12-20 草稿復活的第二個洞。
+    if (
+      deletedCaseIds?.has(newId) ||
+      deletedCaseIds?.has(`case-${row.caseNumber}`) ||
+      deletedCaseIds?.has(`case-${key}`)
+    ) {
+      continue;
+    }
 
     const stageId = resolveStageIdFromSheetName(row.currentStageName) || 'stage_1_prep';
     const stageName = STAGES.find((s) => s.id === stageId)?.name || '1. 準備/需求簽核';

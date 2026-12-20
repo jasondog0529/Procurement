@@ -71,6 +71,65 @@ export function collectDeletedBudgetTombstoneKeys(
   return deleted;
 }
 
+/**
+ * 案件案號正規化鍵：與 googleSheetsService.normalizeSheetCaseKey 對齊
+ * （去前導引號、全形連字號、空白、小寫；Sheets 日期誤判的 0116-08-01 還原為 116-08-01）。
+ */
+export function normalizeCaseNumberKey(caseNumber?: string): string {
+  let cleaned = String(caseNumber || '')
+    .trim()
+    .replace(/^'+/, '')
+    .replace(/[－—–]/g, '-')
+    .replace(/\s+/g, '')
+    .toLowerCase();
+  const dateLike = cleaned.match(/^0?(\d{2,3})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (dateLike) {
+    const yr = Number(dateLike[1]);
+    const mm = Number(dateLike[2]);
+    const dd = Number(dateLike[3]);
+    if (yr >= 90 && yr <= 250 && mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+      cleaned = `${yr}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
+    }
+  }
+  return cleaned;
+}
+
+/**
+ * 案件 tombstone（2026-12-20 誤刪事件）：比照預算 B-05，
+ * 以 Case_History 案件事件（排除預算項目）依時間序重播；
+ * 最後生命週期事件為 deleted 且其後無 created 者，
+ * 不得由 Sheet 舊列 reconcile 加回（草稿復活）。
+ * updated 不解除 tombstone；合法重建（created）才解除。
+ */
+export function collectDeletedCaseTombstoneKeys(
+  history: CaseHistoryEntry[]
+): Set<string> {
+  const tombstoned = new Map<string, boolean>();
+  const sorted = [...(history || [])].sort(
+    (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime()
+  );
+  for (const entry of sorted) {
+    if (entry.lastStageName === '預算項目') continue;
+    const key = normalizeCaseNumberKey(entry.caseNumber);
+    if (!key) continue;
+    if (entry.action === 'deleted') tombstoned.set(key, true);
+    else if (entry.action === 'created') tombstoned.set(key, false);
+  }
+  const deleted = new Set<string>();
+  for (const [key, isDeleted] of tombstoned.entries()) {
+    if (isDeleted) deleted.add(key);
+  }
+  return deleted;
+}
+
+export function isCaseTombstoned(
+  tombstoneKeys: Set<string>,
+  caseNumber?: string
+): boolean {
+  const key = normalizeCaseNumberKey(caseNumber);
+  return Boolean(key) && tombstoneKeys.has(key);
+}
+
 export function isBudgetTombstoned(
   tombstoneKeys: Set<string>,
   budget: Pick<BudgetItem, 'fiscalYear' | 'budgetCode'>

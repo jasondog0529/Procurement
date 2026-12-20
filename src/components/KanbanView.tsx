@@ -306,7 +306,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                                   e.stopPropagation();
                                   onDeleteCase(caseItem.id);
                                 }}
-                                className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors"
+                                className="p-2 -m-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors"
                                 title="刪除採購案（同步刪除 Drive 資料夾與記錄 Sheet 歷程）"
                                 aria-label={`刪除採購案 ${caseItem.caseNumber}`}
                               >

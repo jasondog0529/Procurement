@@ -125,6 +125,11 @@ import {
   syncProcurementSpreadsheet
 } from './services/googleSheetsService';
 import { filterPendingDeletedFromSnapshot } from './services/syncGuards';
+import {
+  createSingleFlight,
+  shouldBlockConfirmOverwrite,
+  validateDeleteTargetSnapshot
+} from './services/deleteGuard';
 import { syncCaseToCalendar } from './services/googleCalendarService';
 import {
   collectDeletedBudgetTombstoneKeys,
@@ -348,20 +353,28 @@ export default function App() {
   }, []);
 
   // 8. 破壞性操作／Google API 寫入前強制確認對話框狀態
-  const [confirmConfig, setConfirmConfig] = useState<{
+  type ConfirmConfig = {
     isOpen: boolean;
+    kind?: 'delete-case' | 'other';
     title: string;
     description: string;
     details?: string[];
     confirmLabel?: string;
     isDestructive?: boolean;
     onConfirm: () => Promise<void> | void;
-  }>({
+  };
+  const [confirmConfig, setConfirmConfigState] = useState<ConfirmConfig>({
     isOpen: false,
     title: '',
     description: '',
     onConfirm: () => {}
   });
+  const confirmConfigRef = useRef<ConfirmConfig>(confirmConfig);
+  confirmConfigRef.current = confirmConfig;
+  // 刪除專用 processing 狀態與 single-flight 鎖（2026-12-20 防誤刪）：
+  // 不與全域 isProcessing 共用，避免其他流程 finally 重新啟用刪除確認。
+  const [isDeleteProcessing, setIsDeleteProcessing] = useState(false);
+  const deleteSingleFlightRef = useRef(createSingleFlight());
 
   // 9. 看板階段推進／退回檢核視窗狀態
   const [stageTransition, setStageTransition] = useState<{
@@ -1301,6 +1314,23 @@ export default function App() {
       onActionClick: action?.onClick
     });
     toastTimerRef.current = setTimeout(() => setToast(null), action ? 10000 : 4500);
+  };
+
+  // 確認框覆寫保護：刪除確認開啟期間，其他確認不得靜默覆寫；
+  // 關閉動作永遠放行。被擋下時明確提示先完成或取消目前的刪除確認。
+  const setConfirmConfig = (
+    next: ConfirmConfig | ((prev: ConfirmConfig) => ConfirmConfig)
+  ) => {
+    const resolved =
+      typeof next === 'function'
+        ? (next as (prev: ConfirmConfig) => ConfirmConfig)(confirmConfigRef.current)
+        : next;
+    if (shouldBlockConfirmOverwrite(confirmConfigRef.current, resolved)) {
+      showToast('已有刪除確認開啟中，請先完成或取消該刪除，再進行其他操作。', 'error');
+      return;
+    }
+    confirmConfigRef.current = resolved;
+    setConfirmConfigState(resolved);
   };
 
   const openCaseDetailModal = (
@@ -4088,8 +4118,20 @@ export default function App() {
     const liveToken = getCachedAccessToken() || accessToken;
 
     const details: string[] = [
+      `承辦人：${targetCase.assignedToName || targetCase.assignedToEmail || '未指派'}；預算金額：NT$ ${targetCase.budgetAmount.toLocaleString()}`,
+      `Drive 資料夾：${targetCase.caseNumber}_${targetCase.caseName}` +
+        (targetCase.driveRootFolderId
+          ? `（資料夾 ID …${targetCase.driveRootFolderId.slice(-4)}）`
+          : '（尚未綁定資料夾）'),
       `本機與預算連動：移除標案主檔並釋放「${linkedBudget?.budgetCode || '未綁定科目'}」佔用額度`
     ];
+    // 對話框快照：確認執行前重驗身分，避免目標被換掉仍照刪。
+    const deleteSnapshot = {
+      id: targetCase.id,
+      caseNumber: targetCase.caseNumber,
+      caseName: targetCase.caseName,
+      driveRootFolderId: targetCase.driveRootFolderId
+    };
 
     if (liveToken) {
       details.push(
@@ -4108,12 +4150,37 @@ export default function App() {
 
     setConfirmConfig({
       isOpen: true,
+      kind: 'delete-case',
       title: '刪除採購標案確認（連動雲端硬碟與歷程）',
       description: `確定要刪除標案「${targetCase.caseNumber} - ${targetCase.caseName}」嗎？此動作會移除該案件並釋放預算動支額度，同時處理 Google 雲端資料夾與試算表歷程。`,
       details,
       isDestructive: true,
       confirmLabel: liveToken ? '確認刪除並同步雲端' : '僅刪除本機資料',
       onConfirm: async () => {
+        // single-flight：連點確認只執行一次，執行中重入直接忽略。
+        if (!deleteSingleFlightRef.current.tryAcquire()) return;
+        // 執行前重驗：目標仍存在且身分與對話框快照一致，否則中止不清理。
+        const currentTarget = latestSnapshotRef.current.cases.find(
+          (c) => c.id === deleteSnapshot.id
+        );
+        const validation = validateDeleteTargetSnapshot(
+          deleteSnapshot,
+          currentTarget
+            ? {
+                id: currentTarget.id,
+                caseNumber: currentTarget.caseNumber,
+                caseName: currentTarget.caseName,
+                driveRootFolderId: currentTarget.driveRootFolderId
+              }
+            : null
+        );
+        if (!validation.ok) {
+          deleteSingleFlightRef.current.release();
+          setConfirmConfig(prev => ({ ...prev, isOpen: false }));
+          showToast(validation.reason || '刪除目標已變更，已中止刪除。', 'error');
+          return;
+        }
+        setIsDeleteProcessing(true);
         setIsProcessing(true);
         setStatusMessage('正在刪除案件、清理 Google Drive 資料夾並寫入 Google Sheet 歷程...');
         const token = getCachedAccessToken() || accessToken;
@@ -4221,6 +4288,8 @@ export default function App() {
             showToast(`已刪除本機案件 ${targetCase.caseNumber}（尚未登入 Google，已保留本機刪除歷程）`, 'info');
           }
         } finally {
+          deleteSingleFlightRef.current.release();
+          setIsDeleteProcessing(false);
           setIsProcessing(false);
           setStatusMessage('');
         }
@@ -6143,7 +6212,7 @@ export default function App() {
         details={confirmConfig.details}
         confirmLabel={confirmConfig.confirmLabel}
         isDestructive={confirmConfig.isDestructive}
-        isLoading={isProcessing}
+        isLoading={isProcessing || isDeleteProcessing}
         onConfirm={confirmConfig.onConfirm}
         onClose={() => setConfirmConfig(prev => ({ ...prev, isOpen: false }))}
       />
