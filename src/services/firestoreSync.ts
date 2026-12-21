@@ -64,7 +64,8 @@ import {
 } from './deletionTombstones';
 import {
   assessListShrink,
-  filterPendingDeletedFromSnapshot
+  filterPendingDeletedFromSnapshot,
+  mergeCloudCasesRespectingDirty
 } from './syncGuards';
 import {
   dedupeCaseHistory,
@@ -5452,10 +5453,16 @@ export async function startFirestoreWorkspaceSync(
           .filter((op) => op.kind === 'case')
           .map((op) => sanitizeDocId(op.id))
       );
+      // 2026-12-21：子節點 op 被略過不得靜默。過去 timeline/payment op
+      // 在此被 filter 掉、或在 commit 階段進 secondaryFailures，pushDiff
+      // 仍回報成功並清 dirty，雲端舊節點隨即覆寫本機檢核結果
+      // （「儲存就回復」）。被略過的子節點一律視為存儲失敗並保留 dirty。
+      const droppedChildOps: SyncWriteOp[] = [];
       const activeOps = candidateActiveOps.filter((op) => {
         if ((op.kind === 'timeline' || op.kind === 'payment') && op.parentCaseId) {
           const parentId = sanitizeDocId(op.parentCaseId);
           if (blockedParentCaseIds.has(parentId)) {
+            droppedChildOps.push(op);
             return false;
           }
           if (
@@ -5463,6 +5470,7 @@ export async function startFirestoreWorkspaceSync(
             !caseCloudMetaMap.has(parentId) &&
             !cloudMasterCaseMap.has(parentId)
           ) {
+            droppedChildOps.push(op);
             return false;
           }
         }
@@ -5517,6 +5525,13 @@ export async function startFirestoreWorkspaceSync(
       };
 
       if (activeOps.length === 0) {
+        if (droppedChildOps.length > 0) {
+          return {
+            uploadedCases: 0,
+            uploadedBudgets: 0,
+            error: `子節點寫入被略過（母案 ${droppedChildOps[0].parentCaseId || ''} 尚未在雲端建立或寫入被擋），節點變更未寫入雲端，本機變更已保留，請勿重新整理後再試存儲`
+          };
+        }
         if (alreadySyncedCaseIds.length > 0) {
           clearPendingDirtyCaseIds(alreadySyncedCaseIds);
         }
@@ -5557,17 +5572,42 @@ export async function startFirestoreWorkspaceSync(
       activeOps.forEach((op) => {
         if (op.dirtyCaseId) trackedInFlightIds.add(op.dirtyCaseId);
       });
-      const { succeededOps, failedOps } = await commitWriteOpsWithIsolation(activeOps);
+      const { succeededOps, failedOps, secondaryFailures } =
+        await commitWriteOpsWithIsolation(activeOps);
+
+      // 子節點（timeline/payment）被略過或次要失敗＝該案存儲未完成：
+      // 不得清 dirty、不得回報成功，否則雲端舊節點會覆寫本機檢核結果。
+      const childFailureOps: Array<{ op: SyncWriteOp; error: unknown }> = [
+        ...droppedChildOps.map((op) => ({
+          op,
+          error: new Error(
+            `子節點寫入被略過（母案 ${op.parentCaseId || ''} 尚未在雲端建立或寫入被擋），節點變更未寫入雲端`
+          )
+        })),
+        ...secondaryFailures.filter(
+          (f) => f.op.kind === 'timeline' || f.op.kind === 'payment'
+        )
+      ];
+      const childFailedParentIds = new Set(
+        childFailureOps
+          .map((f) => (f.op.parentCaseId ? sanitizeDocId(f.op.parentCaseId) : ''))
+          .filter(Boolean)
+      );
+      const allFailedOps = [...failedOps, ...childFailureOps];
 
       const latestLocalById = new Map(
         getLocalSnapshot().cases.map((c) => [sanitizeDocId(c.id), c])
       );
-      const idsToClear = [...alreadySyncedCaseIds];
+      const idsToClear = alreadySyncedCaseIds.filter(
+        (id) => !childFailedParentIds.has(sanitizeDocId(id))
+      );
       const deletedCaseIdsToClear: string[] = [];
       const dirtyBudgetIdsToClear = [...alreadySyncedBudgetIds];
       const deletedBudgetIdsToClear: string[] = [];
       succeededOps.forEach((op) => {
         if (op.kind === 'case' && op.dirtyCaseId) {
+          // 子節點未寫入的案件保留 dirty，雲端快照不得覆寫本機節點。
+          if (childFailedParentIds.has(sanitizeDocId(op.dirtyCaseId))) return;
           const latestLocal = latestLocalById.get(op.dirtyCaseId);
           if (!latestLocal) {
             idsToClear.push(op.dirtyCaseId);
@@ -5608,7 +5648,7 @@ export async function startFirestoreWorkspaceSync(
         (o) => o.kind === 'budget' || o.kind === 'delete_budget'
       ).length;
 
-      if (failedOps.length === 0) {
+      if (allFailedOps.length === 0) {
         if (skippedPermissionItems.length > 0) {
           const summary = reportSkippedPermissionSummary(
             skippedPermissionItems,
@@ -5640,13 +5680,13 @@ export async function startFirestoreWorkspaceSync(
         return { uploadedCases, uploadedBudgets };
       }
 
-      const firstErr = failedOps[0].error;
+      const firstErr = allFailedOps[0].error;
       const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
       return {
         uploadedCases,
         uploadedBudgets,
         error: errMsg,
-        isPermissionBlocked: failedOps.some((f) => isPermissionDeniedError(f.error)),
+        isPermissionBlocked: allFailedOps.some((f) => isPermissionDeniedError(f.error)),
         skippedPermissionItems:
           skippedPermissionItems.length > 0 ? stripFpKey(skippedPermissionItems) : undefined
       };
@@ -5774,8 +5814,20 @@ export async function startFirestoreWorkspaceSync(
         if (!pushRes.error) {
           // B-07：只清 dirty；pending-delete 只能在 master + legacy 刪除
           // 操作成功後逐筆清除，快照未到齊/權限不足時保留 marker。
-          clearPendingDirtyCloudChanges();
-          callbacks.onCasesSnapshot(finalPullCases);
+          // 2026-12-21：push 期間新產生的 dirty（例如檢核剛標記完成）
+          // 不得被無條件清掉，雲端回讀也不得覆寫仍 dirty 的本機案件，
+          // 否則節點完成狀態會在存儲後靜默回復。
+          const remainingDirtyIds = loadPendingDirtyCaseIds();
+          if (remainingDirtyIds.size === 0) {
+            clearPendingDirtyCloudChanges();
+          }
+          callbacks.onCasesSnapshot(
+            mergeCloudCasesRespectingDirty(
+              finalPullCases,
+              getLocalSnapshot().cases,
+              remainingDirtyIds
+            )
+          );
           callbacks.onBudgetsSnapshot(finalPullBudgets);
           emitDiagnostics({
             status: 'synced',

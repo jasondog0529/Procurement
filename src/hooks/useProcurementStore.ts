@@ -29,6 +29,7 @@ import {
 } from '../services/repository/DataRepository';
 import { BOOTSTRAP_ADMIN_EMAIL, normalizeEmail } from '../services/permissions';
 import { appendHistoryEntryDeduped, dedupeCaseHistory } from '../services/historyDedupe';
+import { preserveCompletedNodeEvidence } from '../services/syncGuards';
 
 export function useProcurementStore(repository: IDataRepository) {
   const [cases, setCases] = useState<ProcurementCase[]>(() => {
@@ -294,7 +295,19 @@ export function useProcurementStore(repository: IDataRepository) {
     setCases((prev) => {
       const exists = prev.some((c) => c.id === newOrUpdatedCase.id);
       if (exists) {
-        return prev.map((c) => (c.id === newOrUpdatedCase.id ? newOrUpdatedCase : c));
+        return prev.map((c) => {
+          if (c.id !== newOrUpdatedCase.id) return c;
+          // 2026-12-21：表單以開啟當下 snapshot 整包送回，不得洗掉
+          // 期間 Drive 檢核剛寫入的節點完成證據（儲存就回復）。
+          const preservedNodes = preserveCompletedNodeEvidence(
+            c.nodes,
+            newOrUpdatedCase.nodes
+          );
+          return recalculateCase({
+            ...newOrUpdatedCase,
+            nodes: preservedNodes || newOrUpdatedCase.nodes
+          });
+        });
       }
       return [newOrUpdatedCase, ...prev];
     });
@@ -578,6 +591,26 @@ export function useProcurementStore(repository: IDataRepository) {
     folderId?: string,
     folderUrl?: string
   ) => {
+    // 整案 Drive 檢核新完成的節點寫歷程（2026-12-21 補）：
+    // 過去整案檢核不留歷程，節點被覆寫回復時無從判讀發生順序。
+    const target = cases.find((c) => c.id === caseId);
+    if (target) {
+      const newlyCompleted = updatedNodes.filter((n) => {
+        const before = target.nodes.find((o) => o.code === n.code);
+        return Boolean(n.actualDate?.trim()) && !before?.actualDate?.trim();
+      });
+      if (newlyCompleted.length > 0) {
+        recordHistory(
+          buildHistoryEntry(
+            target,
+            'updated',
+            newlyCompleted
+              .map((n) => `節點 ${n.code} ${n.name} 完成（完成日 ${n.actualDate}，Drive 檢核）`)
+              .join('；')
+          )
+        );
+      }
+    }
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== caseId) return c;

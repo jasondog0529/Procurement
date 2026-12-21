@@ -114,3 +114,85 @@ export function isUnderSharedRoot(
   if (folderId === rootId) return true;
   return parentChain.includes(rootId);
 }
+
+/**
+ * 2026-12-21 檢核回復事件護欄。
+ *
+ * Drive 檢核把節點標記完成只改本機 + dirty；若子節點（Case_Timeline）
+ * 寫入被略過/失敗，而存儲流程仍清 dirty 並以雲端舊節點覆寫本機，
+ * 畫面就會「儲存就回復原來樣子」且無任何錯誤訊息。
+ * 以下兩個純函式供存儲/表單路徑共用，確保：
+ * 1. 雲端快照不得覆寫仍 dirty 的本機案件；
+ * 2. 表單整包存檔不得洗掉既有節點的完成證據（actualDate/Drive 檢核紀錄）。
+ */
+export function mergeCloudCasesRespectingDirty<T extends { id: string }>(
+  cloudCases: T[],
+  localCases: T[],
+  dirtyCaseIds: Set<string>
+): T[] {
+  if (dirtyCaseIds.size === 0) return cloudCases;
+  const dirty = new Set(
+    Array.from(dirtyCaseIds).flatMap((id) => [id, sanitizeId(id)])
+  );
+  const localById = new Map(localCases.map((c) => [sanitizeId(c.id), c]));
+  const merged = cloudCases.map((cloudCase) => {
+    const docId = sanitizeId(cloudCase.id);
+    if ((dirty.has(cloudCase.id) || dirty.has(docId)) && localById.has(docId)) {
+      return { ...localById.get(docId)!, id: cloudCase.id };
+    }
+    return cloudCase;
+  });
+  const mergedIds = new Set(merged.map((c) => sanitizeId(c.id)));
+  localCases.forEach((localCase) => {
+    const docId = sanitizeId(localCase.id);
+    if ((dirty.has(localCase.id) || dirty.has(docId)) && !mergedIds.has(docId)) {
+      merged.push(localCase);
+    }
+  });
+  return merged;
+}
+
+interface NodeEvidenceLike {
+  code: string;
+  actualDate?: string;
+  status?: string;
+  driveMatchedFileName?: string;
+  driveMatchedFileUrl?: string;
+  driveUrl?: string;
+  driveVerifiedAt?: string;
+}
+
+/**
+ * 表單存檔以開啟當下的節點 snapshot 整包送回；若期間 Drive 檢核已把
+ * 節點標記完成，incoming 節點會缺完成證據。此時保留 existing 的證據，
+ * 只接受 incoming 的啟用/期限等表單可編輯欄位。
+ * 表單本身無法編輯 actualDate，因此不影響使用者意圖；要取消完成請在
+ * 案件詳情節點清單操作（updateNode 路徑不受此護欄影響）。
+ */
+export function preserveCompletedNodeEvidence<N extends NodeEvidenceLike>(
+  existingNodes: N[] | undefined,
+  incomingNodes: N[] | undefined
+): N[] | undefined {
+  if (!existingNodes?.length || !incomingNodes?.length) return incomingNodes;
+  const existingByCode = new Map(existingNodes.map((n) => [n.code, n]));
+  return incomingNodes.map((incoming) => {
+    const existing = existingByCode.get(incoming.code);
+    if (!existing) return incoming;
+    const existingHasEvidence = Boolean(
+      existing.actualDate?.trim() || existing.driveVerifiedAt || existing.driveMatchedFileName
+    );
+    const incomingHasEvidence = Boolean(
+      incoming.actualDate?.trim() || incoming.driveVerifiedAt || incoming.driveMatchedFileName
+    );
+    if (!existingHasEvidence || incomingHasEvidence) return incoming;
+    return {
+      ...incoming,
+      actualDate: existing.actualDate,
+      status: existing.status,
+      driveMatchedFileName: existing.driveMatchedFileName,
+      driveMatchedFileUrl: existing.driveMatchedFileUrl,
+      driveUrl: existing.driveUrl,
+      driveVerifiedAt: existing.driveVerifiedAt
+    };
+  });
+}
