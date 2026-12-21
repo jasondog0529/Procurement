@@ -31,6 +31,11 @@ import {
 } from './deletionTombstones';
 import { assertListShrinkAllowed } from './syncGuards';
 import {
+  normalizeRecoveryDateOnly,
+  recoveryBaseDateMemoNote,
+  resolveRecoveryBaseDate
+} from './recoveryBaseDate';
+import {
   isDuplicateHistoryEntry,
   mergeCaseHistoryEntries
 } from './historyDedupe';
@@ -64,6 +69,8 @@ export interface SheetCaseMasterRow {
   awardMethod?: string;
   assignedToName?: string;
   assignedToEmail?: string;
+  /** Case_Master「案件建立日期」欄（YYYY-MM-DD）；舊表無此欄時為 undefined */
+  createdAt?: string;
 }
 
 export interface SheetMasterSnapshot {
@@ -260,7 +267,8 @@ export const CASE_MASTER_HEADERS = [
   '跨年度/母案來源',
   '後續擴充(22-1-7)與期程',
   '承辦人員',
-  '承辦人Email'
+  '承辦人Email',
+  '案件建立日期'
 ];
 
 export const CASE_TIMELINE_HEADERS = [
@@ -325,7 +333,7 @@ const REQUIRED_PROCUREMENT_TABS: Array<{
   frozenRowCount?: number;
 }> = [
   { title: 'Visual_Dashboard', rowCount: 60, columnCount: 22 },
-  { title: 'Case_Master', rowCount: 150, columnCount: 22, frozenRowCount: 1 },
+  { title: 'Case_Master', rowCount: 150, columnCount: 23, frozenRowCount: 1 },
   { title: 'Case_Timeline', rowCount: 500, columnCount: 15, frozenRowCount: 1 },
   { title: 'Budget_Master', rowCount: 150, columnCount: 18, frozenRowCount: 1 },
   { title: 'Payment_Reimbursement', rowCount: 500, columnCount: 15, frozenRowCount: 1 },
@@ -384,7 +392,9 @@ export function buildCaseMasterSheetValues(
       sourceLabel,
       followOnLabel,
       c.assignedToName || c.createdByName || '',
-      c.assignedToEmail || c.createdByEmail || ''
+      c.assignedToEmail || c.createdByEmail || '',
+      // 還原路徑節點基準日來源：匯出建立日，補回時不必用登入當天推估
+      normalizeRecoveryDateOnly(c.createdAt) || ''
     ];
   });
   return [CASE_MASTER_HEADERS, ...masterRows];
@@ -584,7 +594,7 @@ export async function createProcurementSpreadsheet(
             sheetId: 0,
             index: 1,
             title: 'Case_Master',
-            gridProperties: { rowCount: 150, columnCount: 22, frozenRowCount: 1 }
+            gridProperties: { rowCount: 150, columnCount: 23, frozenRowCount: 1 }
           }
         },
         {
@@ -653,7 +663,7 @@ export async function createProcurementSpreadsheet(
             values: visualDashboardRows
           },
           {
-            range: 'Case_Master!A1:V',
+            range: 'Case_Master!A1:W',
             values: buildCaseMasterSheetValues(cases, budgets)
           },
           {
@@ -1072,7 +1082,7 @@ export async function recordCaseDeletionInSheet(
   if (hasHistoryTab) {
     try {
       const existingRes = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchGet?ranges=Case_Master!A1:V&ranges=Budget_Master!A1:R&ranges=Case_History!A1:O&majorDimension=ROWS`,
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchGet?ranges=Case_Master!A1:W&ranges=Budget_Master!A1:R&ranges=Case_History!A1:O&majorDimension=ROWS`,
         { headers: { Authorization: `Bearer ${accessToken}` } }
       );
       if (existingRes.ok) {
@@ -1228,7 +1238,7 @@ export async function ensureRequiredProcurementTabs(
     if (options?.seedHeadersOnNewTabs) {
       const headerBatchData: Array<{ range: string; values: (string | number)[][] }> = [];
       if (createdTabs.includes('Case_Master')) {
-        headerBatchData.push({ range: 'Case_Master!A1:V1', values: [CASE_MASTER_HEADERS] });
+        headerBatchData.push({ range: 'Case_Master!A1:W1', values: [CASE_MASTER_HEADERS] });
       }
       if (createdTabs.includes('Case_Timeline')) {
         headerBatchData.push({ range: 'Case_Timeline!A1:M1', values: [CASE_TIMELINE_HEADERS] });
@@ -1381,7 +1391,8 @@ export function parseCaseMasterSheetRows(values: any[][]): {
       tenderMethod: tenderPart || undefined,
       awardMethod: awardPart || undefined,
       assignedToName: String(row?.[20] || '').trim() || undefined,
-      assignedToEmail: normalizeEmail(row?.[21]) || undefined
+      assignedToEmail: normalizeEmail(row?.[21]) || undefined,
+      createdAt: normalizeRecoveryDateOnly(String(row?.[22] || '').trim())
     });
   }
 
@@ -1460,7 +1471,7 @@ export async function readProcurementMasterSheetSnapshot(
   });
 
   const rangesParams = [
-    'ranges=Case_Master!A1:V',
+    'ranges=Case_Master!A1:W',
     'ranges=Budget_Master!A1:R',
     'ranges=Case_History!A1:O'
   ].join('&');
@@ -1883,6 +1894,16 @@ export function reconcileSheetCaseMasterWithAppCases(params: {
   });
 
   const nowIso = new Date().toISOString();
+  // 還原節點基準日來源之二：Case_History 最近一次 created 事件（目前生命週期起點）
+  const latestCreatedByKey = new Map<string, string>();
+  for (const entry of caseHistory) {
+    if (entry.action !== 'created') continue;
+    const entryKey = normalizeSheetCaseKey(entry.caseNumber);
+    if (!entryKey) continue;
+    const ts = entry.timestamp || entry.rocDateTime;
+    const prev = latestCreatedByKey.get(entryKey);
+    if (!prev || String(ts) > prev) latestCreatedByKey.set(entryKey, String(ts));
+  }
   let addedFromSheetCount = 0;
   let updatedFromSheetCount = dedupedInitial.updatedSurvivingIds.length;
   const modifiedCaseIds: string[] = [...dedupedInitial.updatedSurvivingIds];
@@ -2010,7 +2031,20 @@ export function reconcileSheetCaseMasterWithAppCases(params: {
     const stageName = STAGES.find((s) => s.id === stageId)?.name || '1. 準備/需求簽核';
     const tenderMethod = row.tenderMethod || '公開招標';
     const awardMethod = row.awardMethod || '最低標';
-    const nodes = generateDefaultNodes(nowIso.slice(0, 10));
+    // 節點基準日用案件建立日，不用登入/還原當天（2026-12-21 修復）：
+    // Sheet 建立日期欄 > Case_History created 事件 > 退回今天並註明推估。
+    const baseDate = resolveRecoveryBaseDate(
+      [
+        { source: 'sheet-created-at', label: '總控表案件建立日期', value: row.createdAt },
+        {
+          source: 'history-created',
+          label: 'Case_History 建立事件',
+          value: latestCreatedByKey.get(key)
+        }
+      ],
+      nowIso.slice(0, 10)
+    );
+    const nodes = generateDefaultNodes(baseDate.date);
 
     const assignedEmail =
       normalizeEmail(row.assignedToEmail) || normalizeEmail(fallbackActor?.email) || undefined;
@@ -2047,8 +2081,9 @@ export function reconcileSheetCaseMasterWithAppCases(params: {
       createdByName: fallbackActor?.name || assignedName,
       assignedToEmail: assignedEmail,
       assignedToName: assignedName,
-      createdAt: nowIso,
-      updatedAt: nowIso
+      createdAt: baseDate.date,
+      updatedAt: nowIso,
+      memo: `從 Google Sheets 總控試算表（Case_Master）自動補回；${recoveryBaseDateMemoNote(baseDate)}`
     });
 
     nextCases.push(draftCase);
@@ -2147,7 +2182,7 @@ export async function syncProcurementSpreadsheet(
   // 2. 先清空既有資料列，避免刪除案件後舊列殘留
   const clearRanges = [
     'Visual_Dashboard!A1:D24',
-    'Case_Master!A1:V',
+    'Case_Master!A1:W',
     'Case_Timeline!A1:M',
     'Budget_Master!A1:R',
     'Payment_Reimbursement!A1:O',
@@ -2189,7 +2224,7 @@ export async function syncProcurementSpreadsheet(
             values: buildVisualDashboardValues()
           },
           {
-            range: 'Case_Master!A1:V',
+            range: 'Case_Master!A1:W',
             values: buildCaseMasterSheetValues(cases, budgets)
           },
           {

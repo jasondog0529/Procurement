@@ -26,6 +26,10 @@ import {
   SheetCaseMasterRow
 } from './googleSheetsService';
 import { isUnderSharedRoot } from './syncGuards';
+import {
+  recoveryBaseDateMemoNote,
+  resolveRecoveryBaseDate
+} from './recoveryBaseDate';
 
 export interface DriveActorInfo {
   displayName?: string;
@@ -2324,6 +2328,17 @@ interface FolderBucket {
   files: DriveListedFile[];
 }
 
+function earliestFileModifiedTime(
+  allFolderFiles: Array<{ files: DriveListedFile[] }>,
+  rootFiles: DriveListedFile[]
+): string | undefined {
+  const times = [
+    ...rootFiles.map((f) => f.modifiedTime),
+    ...allFolderFiles.flatMap((g) => g.files.map((f) => f.modifiedTime))
+  ].filter((t): t is string => Boolean(t));
+  return times.length > 0 ? times.sort()[0] : undefined;
+}
+
 async function loadCaseDriveBuckets(
   caseFolderId: string,
   accessToken: string
@@ -3012,7 +3027,7 @@ async function tryReadLatestMasterSheet(
 
     const [valuesRes, budgetRes] = await Promise.all([
       fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/Case_Master!A1:V`,
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/Case_Master!A1:W`,
         { headers: { Authorization: `Bearer ${accessToken}` } }
       ),
       fetch(
@@ -3589,7 +3604,21 @@ export async function recoverCasesFromDrive(
       }
     }
 
-    const baseNodes = generateDefaultNodes(todayStr);
+    // 節點基準日用案件建立日，不用登入/還原當天（2026-12-21 修復）：
+    // 總控表建立日期 > 資料夾建立時間 > 最早檔案修改日 > 退回今天並註明推估。
+    const baseDate = resolveRecoveryBaseDate(
+      [
+        { source: 'sheet-created-at', label: '總控表案件建立日期', value: sheetMeta?.createdAt },
+        { source: 'folder-created', label: 'Drive 資料夾建立時間', value: folder.createdTime },
+        {
+          source: 'earliest-file',
+          label: '資料夾內最早檔案修改日',
+          value: earliestFileModifiedTime(allFolderFiles, rootFiles)
+        }
+      ],
+      todayStr
+    );
+    const baseNodes = generateDefaultNodes(baseDate.date);
     let highestStageId: StageId = 'stage_1_prep';
     const stageOrder: StageId[] = STAGES.map((s) => s.id);
 
@@ -3656,11 +3685,13 @@ export async function recoverCasesFromDrive(
       currentStageName: stageDef.name,
       progressPercentage: 0,
       nodes: hydratedNodes,
-      createdAt: todayStr,
+      createdAt: baseDate.date,
       updatedAt: nowIso,
-      memo: sheetMeta
-        ? '從 Google Drive 案件資料夾暨總控試算表自動掃描還原'
-        : '從 Google Drive 案件資料夾自動掃描還原（請點「編輯」補填預算金額與綁定科目）'
+      memo: `${
+        sheetMeta
+          ? '從 Google Drive 案件資料夾暨總控試算表自動掃描還原'
+          : '從 Google Drive 案件資料夾自動掃描還原（請點「編輯」補填預算金額與綁定科目）'
+      }；${recoveryBaseDateMemoNote(baseDate)}`
     });
 
     const folderTiming = folder.modifiedTime || folder.createdTime;
@@ -3752,6 +3783,11 @@ export async function recoverCasesFromDrive(
       (sheetMeta.currentStageName
         ? STAGES.find((s) => s.name === sheetMeta.currentStageName)
         : undefined) || STAGES[0];
+    // 節點基準日用案件建立日，不用登入/還原當天（2026-12-21 修復）
+    const sheetBaseDate = resolveRecoveryBaseDate(
+      [{ source: 'sheet-created-at', label: '總控表案件建立日期', value: sheetMeta.createdAt }],
+      todayStr
+    );
 
     const reconstructed = recalculateCase({
       id: `case-${cleanDocSuffix}-${sheetSuffix}`.slice(0, 128),
@@ -3778,10 +3814,10 @@ export async function recoverCasesFromDrive(
       currentStageId: matchedStage.id,
       currentStageName: matchedStage.name,
       progressPercentage: 0,
-      nodes: generateDefaultNodes(todayStr),
-      createdAt: todayStr,
+      nodes: generateDefaultNodes(sheetBaseDate.date),
+      createdAt: sheetBaseDate.date,
       updatedAt: nowIso,
-      memo: '從 Google Sheets 總控試算表（Case_Master）自動掃描還原'
+      memo: `從 Google Sheets 總控試算表（Case_Master）自動掃描還原；${recoveryBaseDateMemoNote(sheetBaseDate)}`
     });
     recoveredCases.push(reconstructed);
   }
@@ -5141,7 +5177,20 @@ export async function recoverPersonalDriveCases(
       folder.id,
       accessToken
     );
-    const baseNodes = generateDefaultNodes(todayStr);
+    // 節點基準日用案件建立日，不用登入/匯入當天（2026-12-21 修復）：
+    // 資料夾建立時間 > 最早檔案修改日 > 退回今天並註明推估。
+    const baseDate = resolveRecoveryBaseDate(
+      [
+        { source: 'folder-created', label: 'Drive 資料夾建立時間', value: folder.createdTime },
+        {
+          source: 'earliest-file',
+          label: '資料夾內最早檔案修改日',
+          value: earliestFileModifiedTime(allFolderFiles, rootFiles)
+        }
+      ],
+      todayStr
+    );
+    const baseNodes = generateDefaultNodes(baseDate.date);
     let highestStageId: StageId = 'stage_1_prep';
     const hydratedNodes = baseNodes.map((node) => {
       const resolved = findNodeMatchAcrossBuckets(node, childFolders, allFolderFiles, rootFiles);
@@ -5196,9 +5245,9 @@ export async function recoverPersonalDriveCases(
       currentStageName: stageDef.name,
       progressPercentage: 0,
       nodes: hydratedNodes,
-      createdAt: todayStr,
+      createdAt: baseDate.date,
       updatedAt: nowIso,
-      memo: '從個人 Google Drive 案件資料夾匯入至團隊工作區（請補填預算金額與綁定科目）'
+      memo: `從個人 Google Drive 案件資料夾匯入至團隊工作區（請補填預算金額與綁定科目）；${recoveryBaseDateMemoNote(baseDate)}`
     });
 
     recoveredCases.push(reconstructed);
