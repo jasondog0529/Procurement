@@ -756,7 +756,21 @@ export function serializeCaseTimelineNodeForFirestore(
     serverUpdatedAt: serverTimestamp()
   };
 
-  return stripUndefinedDeep(raw);
+  const serialized = stripUndefinedDeep(raw) as Record<string, unknown>;
+  // 2026-12-21：線上 rules 的 timelineUpdateAllowed 限制文件 keys <= 24，
+  // 但 create 白名單有 27 欄。預設節點 20 欄，Drive 檢核補上 actualDate +
+  // driveUrl/driveMatchedFileName/driveMatchedFileUrl/driveVerifiedAt 後變 25 欄，
+  // 更新被 Missing or insufficient permissions 擋下、完成狀態被雲端舊值覆寫。
+  // 超限時依序捨棄可重建欄位：driveUrl（與 driveMatchedFileUrl 重複）、
+  // description/legalReference/driveSubfolderName（標準節點靜態設定，
+  // docDataToTimelineNode 讀回時由 STANDARD_NODES_CONFIG 補回）。
+  // 使用者資料（notes/calendarEventId/檢核證據）永不捨棄。
+  const droppable = ['driveUrl', 'description', 'legalReference', 'driveSubfolderName'];
+  for (const key of droppable) {
+    if (Object.keys(serialized).length <= 24) break;
+    delete serialized[key];
+  }
+  return serialized;
 }
 
 export function validateSerializedCaseTimelinePayload(
@@ -2289,13 +2303,21 @@ const NODE_ORDER_MAP = new Map<string, number>(
 );
 
 export function docDataToTimelineNode(data: Record<string, unknown>): TimelineNode {
+  // 序列化超限時捨棄的靜態欄位在此由標準節點設定補回（見上方 keys 上限說明）
+  const standard = STANDARD_NODES_CONFIG.find((n) => n.code === String(data.code || ''));
   return stripUndefinedDeep({
     code: String(data.code || ''),
     name: String(data.name || ''),
     stageId: (data.stageId as StageId) || 'stage_1_prep',
     stageName: String(data.stageName || ''),
-    description: typeof data.description === 'string' ? data.description : '',
-    legalReference: typeof data.legalReference === 'string' ? data.legalReference : '',
+    description:
+      typeof data.description === 'string' && data.description
+        ? data.description
+        : standard?.description || '',
+    legalReference:
+      typeof data.legalReference === 'string' && data.legalReference
+        ? data.legalReference
+        : standard?.legalReference || '',
     isRequired: Boolean(data.isRequired),
     isEnabled: data.isEnabled !== false,
     targetDate: String(data.targetDate || ''),
@@ -2304,8 +2326,15 @@ export function docDataToTimelineNode(data: Record<string, unknown>): TimelineNo
     status: (data.status as NodeStatus) || 'upcoming',
     notes: typeof data.notes === 'string' ? data.notes : undefined,
     driveSubfolderName:
-      typeof data.driveSubfolderName === 'string' ? data.driveSubfolderName : undefined,
-    driveUrl: typeof data.driveUrl === 'string' ? data.driveUrl : undefined,
+      typeof data.driveSubfolderName === 'string' && data.driveSubfolderName
+        ? data.driveSubfolderName
+        : standard?.driveSubfolderName,
+    driveUrl:
+      typeof data.driveUrl === 'string'
+        ? data.driveUrl
+        : typeof data.driveMatchedFileUrl === 'string'
+          ? data.driveMatchedFileUrl
+          : undefined,
     driveMatchedFileName:
       typeof data.driveMatchedFileName === 'string' ? data.driveMatchedFileName : undefined,
     driveMatchedFileUrl:
