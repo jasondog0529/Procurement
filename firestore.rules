@@ -235,7 +235,7 @@ service cloud.firestore {
     function timelineUpdateAllowed(member, workspaceId, data, old, timelineId) {
       return isValidId(timelineId)
         && data.id == timelineId && data.workspaceId == workspaceId
-        && data.keys().size() <= 24
+        && data.keys().size() <= 27
         && data.status in ['completed', 'in_progress', 'upcoming', 'overdue', 'skipped']
         && data.serverCreatedAt is timestamp && data.serverUpdatedAt is timestamp
         && canMutateChildLazy(member, workspaceId, data.caseId, false)
@@ -270,7 +270,7 @@ service cloud.firestore {
     function paymentUpdateAllowed(member, workspaceId, data, old, paymentId) {
       return isValidId(paymentId)
         && data.id == paymentId && data.workspaceId == workspaceId
-        && data.keys().size() <= 24
+        && data.keys().size() <= 27
         && data.serverCreatedAt is timestamp && data.serverUpdatedAt is timestamp
         && canMutateChildLazy(member, workspaceId, data.caseId, true)
         && ((!('id' in old) || !(old.id is string) || old.id.size() == 0) ? isAdminData(member, workspaceId) : (data.id == old.id || isAdminData(member, workspaceId)))
@@ -297,6 +297,12 @@ service cloud.firestore {
         && ((!('createdByEmail' in old) || !(old.createdByEmail is string) || old.createdByEmail.size() == 0) ? isAdminData(member, workspaceId) : (data.createdByEmail.lower() == old.createdByEmail.lower() || isAdminData(member, workspaceId)))
         && ((!('serverCreatedAt' in old) || !(old.serverCreatedAt is timestamp)) ? (isAdminData(member, workspaceId) && data.serverCreatedAt == request.time) : (data.serverCreatedAt == old.serverCreatedAt || (isAdminData(member, workspaceId) && data.serverCreatedAt == request.time)))
         && data.serverUpdatedAt == request.time
+        // 2026-12-21 rules v4：案件建立日期 createdAt 僅管理員可修正
+        // （管理員專用修正功能）；承辦人更新時 createdAt 必須與舊值相同。
+        // 舊文件缺 createdAt 時僅管理員可補。便宜欄位比對，不用 diff()。
+        && ((!('createdAt' in old) || !(old.createdAt is string) || old.createdAt.size() == 0)
+          ? isAdminData(member, workspaceId)
+          : (data.createdAt == old.createdAt || isAdminData(member, workspaceId)))
         && (
           isAdminData(member, workspaceId)
           // 2026-12-11 瘦身：原本此分支用 data.diff(old).affectedKeys().hasOnly([47 鍵])
@@ -981,7 +987,8 @@ service cloud.firestore {
         && unchanged(data, old, 'awardAmount') && unchanged(data, old, 'tenderMethod')
         && unchanged(data, old, 'awardMethod') && unchanged(data, old, 'currentStageId')
         && unchanged(data, old, 'assignedToEmail') && unchanged(data, old, 'budgetItemId')
-        && unchanged(data, old, 'budgetCode') && unchanged(data, old, 'fiscalYear');
+        && unchanged(data, old, 'budgetCode') && unchanged(data, old, 'fiscalYear')
+        && unchanged(data, old, 'createdAt');
     }
 
     function dashboardUpdateAllowed(member, workspaceId, data, old, docId) {

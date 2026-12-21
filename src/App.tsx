@@ -130,6 +130,7 @@ import {
   shouldBlockConfirmOverwrite,
   validateDeleteTargetSnapshot
 } from './services/deleteGuard';
+import { applyCaseCreatedAtFix } from './services/caseCreatedAtFix';
 import { syncCaseToCalendar } from './services/googleCalendarService';
 import {
   collectDeletedBudgetTombstoneKeys,
@@ -191,6 +192,7 @@ export default function App() {
     attachDriveFolderToCase,
     bulkUpdateCaseFolders,
     updateCaseAssignee,
+    updateCaseCreatedAt,
     backfillCaseAttributions,
     updateCaseFollowOn,
     attachSpreadsheetToAllCases,
@@ -4006,6 +4008,63 @@ export default function App() {
     showToast(`已更新本案承辦人員為「${label}」${offlineHint}！`, 'success');
   };
 
+
+  // 管理員專用：修正案件建立日期（只改 createdAt，不重算節點期限）。
+  const handleFixCaseCreatedAt = (caseId: string, newDate: string) => {
+    const targetCase = cases.find((c) => c.id === caseId);
+    if (!targetCase) return;
+    const result = applyCaseCreatedAtFix(
+      targetCase,
+      newDate,
+      workspaceAccess.role,
+      formatDate(new Date())
+    );
+    if (!result.ok) {
+      showToast(result.error, 'error');
+      return;
+    }
+    setConfirmConfig({
+      isOpen: true,
+      kind: 'other',
+      title: '修正案件建立日期',
+      description: `確定要修正 ${targetCase.caseNumber}「${targetCase.caseName}」的建立日期嗎？`,
+      details: [
+        `建立日期：${result.oldDate} → ${result.newDate}`,
+        '只修正建立日期，不會自動重算 22 節點期限；期限請照對照表手動還原。',
+        '承辦人與原建案人不會變更，修正會寫入 Case_History 歷程。'
+      ],
+      confirmLabel: '確認修正',
+      onConfirm: () => {
+        updateCaseCreatedAt(caseId, result.newDate);
+        const now = new Date();
+        appendCaseHistory({
+          id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: now.toISOString(),
+          rocDateTime: `${formatDate(now)} ${now.toTimeString().slice(0, 8)}`,
+          action: 'updated',
+          fiscalYear: targetCase.fiscalYear || 116,
+          budgetCode: targetCase.budgetCode || '未綁定',
+          caseNumber: targetCase.caseNumber,
+          caseName: targetCase.caseName,
+          category: targetCase.category,
+          budgetAmount: targetCase.budgetAmount,
+          awardAmount: targetCase.awardAmount,
+          reimbursedAmount: targetCase.reimbursedAmount || 0,
+          lastStageName: targetCase.currentStageName,
+          contractorName: targetCase.contractorName,
+          driveCleanupStatus: '-',
+          operatorEmail: firebaseUser?.email || user?.email || undefined,
+          note: result.historyNote
+        });
+        scheduleGoogleSheetSync();
+        showToast(
+          `已修正 ${targetCase.caseNumber} 建立日期為 ${result.newDate}，請按變更存儲同步雲端；節點期限未自動重算。`,
+          'success'
+        );
+      }
+    });
+  };
+
   // 4. 更新採購案之履約付款週期與分期核銷明細（即時同步預算使用率）
   const handleUpdateCaseBilling = (
     caseId: string,
@@ -6080,6 +6139,8 @@ export default function App() {
         teamMembers={teamMembers}
         canAssignHandler={canUserAssignHandler(workspaceAccess)}
         onUpdateCaseAssignee={handleUpdateCaseAssignee}
+        canFixCreatedAt={workspaceAccess.role === 'admin' && workspaceAccess.status === 'authorized'}
+        onFixCaseCreatedAt={handleFixCaseCreatedAt}
         canEditCase={activeCaseForDetail ? canUserEditCase(workspaceAccess, activeCaseForDetail) : true}
         canDeleteCase={workspaceAccess.permissions.canDeleteCase}
         canManageBilling={activeCaseForDetail ? canUserEditBilling(workspaceAccess, activeCaseForDetail) : true}

@@ -486,6 +486,15 @@ export function useProcurementStore(repository: IDataRepository) {
     bumpLocalMutation([caseId]);
   };
 
+  // 管理員修正案件建立日期：只改 createdAt，節點與歸屬欄位原樣保留。
+  // 角色檢查與歷程由 App 層負責（store 不知道登入身分）。
+  const updateCaseCreatedAt = (caseId: string, newDate: string) => {
+    setCases((prev) =>
+      prev.map((c) => (c.id === caseId ? { ...c, createdAt: newDate } : c))
+    );
+    bumpLocalMutation([caseId]);
+  };
+
   const backfillCaseAttributions = (
     updates: Array<{
       caseId: string;
@@ -698,6 +707,7 @@ export function useProcurementStore(repository: IDataRepository) {
     attachDriveFolderToCase,
     bulkUpdateCaseFolders,
     updateCaseAssignee,
+    updateCaseCreatedAt,
     backfillCaseAttributions,
     updateCaseFollowOn,
     attachSpreadsheetToAllCases,

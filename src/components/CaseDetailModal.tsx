@@ -87,6 +87,8 @@ interface CaseDetailModalProps {
     assignedToEmail?: string,
     assignedToName?: string
   ) => void;
+  canFixCreatedAt?: boolean;
+  onFixCaseCreatedAt?: (caseId: string, newDate: string) => void;
   canEditCase?: boolean;
   canDeleteCase?: boolean;
   canManageBilling?: boolean;
@@ -133,6 +135,8 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
   teamMembers = [],
   canAssignHandler = false,
   onUpdateCaseAssignee,
+  canFixCreatedAt = false,
+  onFixCaseCreatedAt,
   canEditCase = true,
   canDeleteCase = true,
   canManageBilling = true,
@@ -152,6 +156,7 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
   }));
   const [hasSessionEdits, setHasSessionEdits] = useState(false);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
+  const [createdAtInput, setCreatedAtInput] = useState<string>('');
 
   const lastExpansionKeyRef = React.useRef<string>('');
   const lastOpenedCaseIdRef = React.useRef<string>('');
@@ -633,6 +638,38 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
                   </div>
                 )}
               </div>
+
+
+              {/* 管理員專用：修正案件建立日期（只改建立日，不重算節點期限） */}
+              {canFixCreatedAt && onFixCaseCreatedAt && (
+                <div className="p-3.5 bg-amber-50 rounded-2xl border border-amber-200 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-bold text-slate-800 text-xs">案件建立日期（管理員修正）</div>
+                    <div className="text-[11px] text-slate-600">
+                      目前：<span className="font-mono font-semibold text-slate-900">{(caseItem.createdAt || '').slice(0, 10) || '未記錄'}</span>
+                      <span className="text-slate-400"> · 只改建立日期，不會自動重算節點期限，期限請手動還原</span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="date"
+                      value={createdAtInput}
+                      max={new Date().toISOString().slice(0, 10)}
+                      onChange={(e) => setCreatedAtInput(e.target.value)}
+                      aria-label="修正後建立日期"
+                      className="px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      disabled={!createdAtInput || createdAtInput === (caseItem.createdAt || '').slice(0, 10)}
+                      onClick={() => onFixCaseCreatedAt(caseItem.id, createdAtInput)}
+                      className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold"
+                    >
+                      修正建立日期
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Contractor & Drive Folder Section */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
