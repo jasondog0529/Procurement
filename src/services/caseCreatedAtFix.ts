@@ -13,6 +13,19 @@ export type CreatedAtFixResult =
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+// 編輯表單「起算基準日」與 createdAt 同一欄位（2026-12-22 Ko 核准改唯讀）：
+// 編輯既有案件時表單不得改寫 createdAt，修正只走管理員入口
+// （applyCaseCreatedAtFix）或還原路徑；新增案件時基準日即建立日，可選。
+// 這也保證 handler 編輯存檔 payload 的 createdAt 與雲端舊值相同，
+// rules v4（createdAt 僅管理員可改）不會連帶擋下整包存檔。
+export function resolveFormCreatedAt(
+  editingCase: Pick<ProcurementCase, 'createdAt'> | null | undefined,
+  formStartDate: string
+): string {
+  if (editingCase) return editingCase.createdAt;
+  return formStartDate;
+}
+
 export function validateCreatedAtFix(
   newDate: string,
   todayStr: string

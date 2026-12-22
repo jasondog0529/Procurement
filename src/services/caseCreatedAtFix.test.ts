@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { applyCaseCreatedAtFix, validateCreatedAtFix } from './caseCreatedAtFix';
+import { applyCaseCreatedAtFix, resolveFormCreatedAt, validateCreatedAtFix } from './caseCreatedAtFix';
 import { generateDefaultNodes } from './procurementDefaults';
 import type { ProcurementCase } from '../types/procurement';
 
@@ -37,5 +37,13 @@ assert.ok(validateCreatedAtFix('2026/12/11', '2026-12-22'));
 assert.ok(validateCreatedAtFix('2026-02-30', '2026-12-22'));
 assert.equal(validateCreatedAtFix('2026-12-11', '2026-12-22'), null);
 assert.equal(applyCaseCreatedAtFix(baseCase, '2026-12-20', 'admin', '2026-12-22').ok, false);
+
+// 編輯表單起算基準日唯讀：編輯存檔 createdAt 原樣保留，不被表單 state 改寫
+// （handler 編輯 payload 與雲端舊值相同，rules v4 不連帶擋整包存檔）
+assert.equal(resolveFormCreatedAt(baseCase, '2026-12-22'), '2026-12-20');
+assert.equal(resolveFormCreatedAt(baseCase, baseCase.createdAt), baseCase.createdAt);
+// 新增案件：基準日可選，即建立日
+assert.equal(resolveFormCreatedAt(null, '2026-12-22'), '2026-12-22');
+assert.equal(resolveFormCreatedAt(undefined, '2026-12-01'), '2026-12-01');
 
 console.log('caseCreatedAtFix tests passed');

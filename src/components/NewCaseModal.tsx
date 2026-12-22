@@ -39,6 +39,7 @@ import {
   inferSuggestedLawFlags
 } from '../services/procurementRulesEngine';
 import { normalizeSheetCaseNumberText } from '../services/googleSheetsService';
+import { resolveFormCreatedAt } from '../services/caseCreatedAtFix';
 import {
   AlertCircle,
   AlertTriangle,
@@ -728,6 +729,9 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
   if (!isOpen) return null;
 
   const handleStartDateChange = (newDate: string) => {
+    // 編輯既有案件：起算基準日（= 建立日期）唯讀，修正只走管理員入口；
+    // 既有節點期限不在此重算，只在節點清單手動改。
+    if (editingCase) return;
     setStartDate(newDate);
     if (!editingCase) {
       setNodes(
@@ -909,7 +913,8 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
       currentStageName: editingCase?.currentStageName || '1. 準備/需求階段',
       progressPercentage: 0,
       nodes,
-      createdAt: startDate,
+      // 編輯模式原樣保留建立日期，不被表單 state 改寫（見 resolveFormCreatedAt）。
+      createdAt: resolveFormCreatedAt(editingCase, startDate),
       updatedAt: new Date().toISOString(),
       memo,
       createdByUid: editingCase ? editingCase.createdByUid : (currentAccess?.currentUid || undefined),
@@ -1428,13 +1433,27 @@ export const NewCaseModal: React.FC<NewCaseModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">起算基準日 (自動推算排程)</label>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                {editingCase ? '起算基準日 (案件建立日期)' : '起算基準日 (自動推算排程)'}
+              </label>
               <input
                 type="date"
                 value={startDate}
                 onChange={(e) => handleStartDateChange(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl font-mono text-xs text-slate-900"
+                readOnly={Boolean(editingCase)}
+                disabled={Boolean(editingCase)}
+                title={editingCase ? '建立日期修正請管理員至案件詳情操作' : undefined}
+                className={`w-full px-3 py-2 border rounded-xl font-mono text-xs ${
+                  editingCase
+                    ? 'bg-slate-100 border-slate-200 text-slate-500 cursor-not-allowed'
+                    : 'bg-slate-50 border-slate-300 text-slate-900'
+                }`}
               />
+              {editingCase && (
+                <p className="mt-1 text-[10px] text-slate-500">
+                  建立日期修正請管理員至案件詳情操作；節點期限請在節點清單手動調整。
+                </p>
+              )}
             </div>
           </div>
 
