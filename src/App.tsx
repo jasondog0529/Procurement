@@ -136,7 +136,7 @@ import {
   collectDeletedBudgetTombstoneKeys,
   isBudgetTombstoned
 } from './services/deletionTombstones';
-import { createProcurementDoc, DocTemplateType } from './services/googleDocsService';
+import { createCustomProcurementDoc, createProcurementDoc, DocTemplateType } from './services/googleDocsService';
 import { createProcurementVendorForm } from './services/googleFormsService';
 import { createBackupJsonString } from './services/googleSitesDeployGenerator';
 
@@ -4915,6 +4915,85 @@ export default function App() {
     });
   };
 
+
+  // 10b. 批次 B：決策表與 1-1 事實表產生的簽呈（草稿／正式版分流，每次建立新版本）
+  const handleCreateDecisionDoc = async (
+    caseItem: ProcurementCase,
+    title: string,
+    bodyText: string,
+    isFormal: boolean
+  ) => {
+    if (
+      !ensurePermission(
+        canUserEditCase(workspaceAccess, caseItem),
+        '您目前沒有為此採購案產製 Google Docs 簽呈之權限。'
+      )
+    ) {
+      return;
+    }
+    const preCheck = await ensureTeamDriveTargetReady('產製 1-1 簽呈並歸檔');
+    if (!preCheck.ok) return;
+    const token = await requireToken();
+    if (!token) return;
+
+    setConfirmConfig({
+      isOpen: true,
+      title: isFormal ? '產生正式版 1-1 簽呈' : '產生草稿版 1-1 簽呈（待確認）',
+      description: isFormal
+        ? '決策表與事實表已齊全，將建立新版本 Google Doc 並歸檔至 01_需求簽核。'
+        : '目前仍有待確認或攔阻事項，文件會標示【草稿／待確認】，不可作為正式簽呈陳核。',
+      details: [
+        `標案名稱：${caseItem.caseName}`,
+        '目標存放資料夾：📁 01_需求簽核',
+        '每次產生新版本，不覆蓋既有簽呈'
+      ],
+      confirmLabel: isFormal ? '確認產生正式版' : '確認產生草稿',
+      onConfirm: async () => {
+        const driveTarget = await ensureTeamDriveTargetReady('產製 1-1 簽呈並歸檔');
+        if (!driveTarget.ok) {
+          setConfirmConfig(prev => ({ ...prev, isOpen: false }));
+          return;
+        }
+        const activeToken = await requireToken();
+        if (!activeToken) return;
+        setConfirmConfig(prev => ({ ...prev, isOpen: false }));
+        setIsProcessing(true);
+        setStatusMessage('正在產生 1-1 簽呈並存放於「01_需求簽核」...');
+        try {
+          const res = await createCustomProcurementDoc(
+            caseItem,
+            title,
+            bodyText,
+            activeToken,
+            driveTarget.sharedRootId,
+            buildTeamDrivePermissionOptions(
+              caseItem,
+              driveTarget.ownerEmail,
+              driveTarget.requireSharedTeamRoot
+            )
+          );
+          showToast(
+            `已建立「${res.title}」，並歸檔於「${res.targetSubfolderName}」！`,
+            'success',
+            { url: res.documentUrl, label: '立即開啟文件' }
+          );
+          if (res.caseFolderId && (!caseItem.driveRootFolderId || caseItem.driveRootFolderId !== res.caseFolderId)) {
+            attachDriveFolderToCase(
+              caseItem.id,
+              res.caseFolderId,
+              res.caseFolderUrl || `https://drive.google.com/drive/folders/${res.caseFolderId}`
+            );
+          }
+        } catch (e: any) {
+          handleWorkspaceApiError('建立 1-1 簽呈 Google Doc', e);
+        } finally {
+          setIsProcessing(false);
+          setStatusMessage('');
+        }
+      }
+    });
+  };
+
   // 11. Google Forms：產生廠商里程碑提報表單並歸檔於 04_契約履約
   const handleCreateVendorForm = async (caseItem: ProcurementCase) => {
     if (
@@ -6163,6 +6242,7 @@ export default function App() {
         onCreateDriveFolder={handleCreateDriveFolder}
         onSyncCalendar={handleSyncCalendar}
         onCreateDocMemo={(c) => handleCreateDocMemo(c, 'procurement_memo')}
+        onCreateDecisionDoc={handleCreateDecisionDoc}
         onCreateVendorForm={handleCreateVendorForm}
         onAdvanceStage={(caseItem, nextStageId) => handleOpenStageTransition(caseItem, nextStageId, 'forward')}
         onRevertStage={(caseItem, prevStageId) => handleOpenStageTransition(caseItem, prevStageId, 'backward')}

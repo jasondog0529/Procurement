@@ -7,6 +7,8 @@ import React, { useEffect, useState } from 'react';
 import { ProcurementCategory } from '../types/procurement';
 import { STATUTORY_RULES_REFERENCE, addDays, formatDate } from '../services/procurementDefaults';
 import { BUDGET_STATUTORY_RULES } from '../services/budgetDefaults';
+import { evaluateProcurementDecision } from '../services/procurementDecisionEngine';
+import { AMOUNT_LEVEL_LABELS } from '../services/procurementMemo';
 import { 
   Calculator, 
   Scale, 
@@ -66,93 +68,77 @@ export const StatutoryCalculatorModal: React.FC<StatutoryCalculatorModalProps> =
 
   if (!isOpen) return null;
 
-  // Level Calculation Logic
+  // Level Calculation Logic（批次 B：改用採購決策規則引擎，與決策表同一套規則）
   const calculateLevel = (amount: number, category: ProcurementCategory) => {
-    if (amount <= 150000) {
-      return {
-        levelName: '小額採購 (15萬元以下)',
-        badgeColor: 'bg-emerald-100 text-emerald-800 border-emerald-300',
-        thresholdNote: '依中央機關未達公告金額採購招標辦法第5條，得逕洽廠商採購，免刊登公告及免收押標金/履約保證金。',
-        supervision: '由承辦單位逕行辦理，免派員監辦（首長或授權人另有規定者除外）。',
-        legalArticle: '政府採購法第23條、未達公告金額招標辦法第5條'
-      };
-    } else if (amount < 1500000) {
-      return {
-        levelName: '未達公告金額採購 (15萬 ~ 150萬元)',
-        badgeColor: 'bg-blue-100 text-blue-800 border-blue-300',
-        thresholdNote: '得以公開取得3家以上廠商之書面報價或企劃書辦理（等標期至少5日，電子領投可縮至3日），並可簽准未滿3家當場改採限制性招標。',
-        supervision: '主計及政風單位得採「書面審核監辦」或「實地監辦」。',
-        legalArticle: '政府採購法第49條、未達公告金額招標辦法第2條、第3條'
-      };
-    } else {
-      const auditLimit = category === '勞務' ? 10000000 : 50000000;
-      const hugeLimit = category === '勞務' ? 20000000 : (category === '財物' ? 100000000 : 200000000);
-
-      if (amount >= hugeLimit) {
-        return {
-          levelName: '巨額採購',
-          badgeColor: 'bg-purple-100 text-purple-800 border-purple-300',
-          thresholdNote: `巨額標準：${category}採購為新台幣 ${hugeLimit.toLocaleString()} 元整。須編寫預期使用效益評估報告陳報上級機關，等標期至少 28 日，工程案須辦理公開閱覽至少 5 個辦公日。`,
-          supervision: '上級機關應派員監辦開標、決標及驗收（含機關主計/政風實地監辦）。',
-          legalArticle: '政府採購法第12條、第34條、第111條、巨額工程採購效益評估要點'
-        };
-      } else if (amount >= auditLimit) {
-        return {
-          levelName: '查核金額以上採購',
-          badgeColor: 'bg-amber-100 text-amber-800 border-amber-300',
-          thresholdNote: `查核金額標準：${category}採購為新台幣 ${auditLimit.toLocaleString()} 元整。等標期至少 21 日，開標、決標及驗收均須於規定期限前報請上級機關派員監辦。`,
-          supervision: '上級機關「監辦開標、決標及驗收」，且須事先報請核備。',
-          legalArticle: '政府採購法第12條、施行細則第8條至第11條'
-        };
-      } else {
-        return {
-          levelName: '公告金額以上、未達查核金額採購',
-          badgeColor: 'bg-indigo-100 text-indigo-800 border-indigo-300',
-          thresholdNote: '原則採公開招標（等標期至少14日）或經公開評選限制性招標，須先成立評選委員會（若有評選），且於決標日起30日內刊登決標公告。',
-          supervision: '機關會計（主計）及政風單位「實地監辦」開標、比減價、決標及驗收。',
-          legalArticle: '政府採購法第13條、第18條、第19條、第61條'
-        };
-      }
-    }
+    const decision = evaluateProcurementDecision({
+      categoryMix: [{ category, budgetAmount: amount }],
+      amountCalculation: { mode: 'standard', baseAmount: amount },
+      budget: { availableAmount: amount, status: 'approved' },
+      tender: { selectedMethod: amount <= 150000 ? 'small_direct' : amount < 1500000 ? 'public_solicitation_49' : 'open' },
+      award: { principle: 'lowest_with_base_price', evaluationMode: 'none' },
+      schedule: {}
+    });
+    const level = decision.amountLevel;
+    const badgeColor =
+      level === 'small' ? 'bg-emerald-100 text-emerald-800 border-emerald-300' :
+      level === 'below_announcement' ? 'bg-blue-100 text-blue-800 border-blue-300' :
+      level === 'large' ? 'bg-purple-100 text-purple-800 border-purple-300' :
+      level === 'supervision' ? 'bg-amber-100 text-amber-800 border-amber-300' :
+      'bg-indigo-100 text-indigo-800 border-indigo-300';
+    const supervision = decision.obligations
+      .filter((item) => item.code.startsWith('supervision.'))
+      .map((item) => `${item.title}（${item.legalBasis}）`)
+      .join('；') || '由承辦單位逕行辦理，免派員監辦（首長或授權人另有規定者除外）。';
+    const thresholdNote =
+      level === 'small' ? '小額採購得逕洽廠商辦理；臺北市小額依據待管理員確認，引擎先以15萬元為預設並標示待確認。' :
+      level === 'below_announcement' ? '公開取得三家以上廠商書面報價或企劃書，等標期至少5日；電子領標、電子投標縮短規則依招標期限標準第9條與下限辦理。' :
+      level === 'large' ? '巨額採購等標期至少28日，並應依現行規定辦理效益評估、公開閱覽與上級監辦確認。' :
+      level === 'supervision' ? '查核金額以上等標期至少21日，開標、決標及驗收須報請上級機關派員監辦。' :
+      '公告金額以上原則公開招標，等標期至少14日，決標日起30日內刊登決標公告。';
+    return {
+      levelName: level ? AMOUNT_LEVEL_LABELS[level] : '待確認',
+      badgeColor,
+      thresholdNote,
+      supervision,
+      legalArticle: decision.legalCitations.join('、')
+    };
   };
 
   const levelResult = calculateLevel(budgetInput, categoryInput);
 
-  // Tender Period Calculation Logic
+  // Tender Period Calculation Logic（批次 B：招標期限標準第9條，電子領標-3、電子投標-2，各守下限）
   const calculateTenderPeriod = () => {
-    let baseDays = 14;
-    let desc = '公告金額以上公開招標基本等標期 14 日';
-    let minLimit = 7;
-
-    if (tenderMethod === 'open_quote') {
-      baseDays = 5;
-      desc = '未達公告金額公開取得報價單或企劃書基本等標期 5 日';
-      minLimit = 3;
-    } else if (tenderMethod === 'audit_tender') {
-      baseDays = 21;
-      desc = '查核金額以上公開招標基本等標期 21 日';
-      minLimit = 14;
-    } else if (tenderMethod === 'huge_tender') {
-      baseDays = 28;
-      desc = '巨額採購公開招標基本等標期 28 日';
-      minLimit = 14;
-    }
-
-    let discount = 0;
-    if (hasElectronicTender) discount += 1;
-    if (hasElectronicSubmission) discount += 1;
-
-    const finalDays = Math.max(minLimit, baseDays - discount);
+    const amountByMethod = {
+      open_quote: 1000000,
+      open_tender: 5000000,
+      audit_tender: 10000000,
+      huge_tender: 20000000
+    } as const;
+    const decision = evaluateProcurementDecision({
+      categoryMix: [{ category: '勞務', budgetAmount: amountByMethod[tenderMethod] }],
+      amountCalculation: { mode: 'standard', baseAmount: amountByMethod[tenderMethod] },
+      budget: { availableAmount: amountByMethod[tenderMethod], status: 'approved' },
+      tender: { selectedMethod: tenderMethod === 'open_quote' ? 'public_solicitation_49' : 'open' },
+      award: { principle: 'lowest_with_base_price', evaluationMode: 'none' },
+      schedule: {
+        proposedTenderPeriodDays: 99,
+        reductions: {
+          electronicDocumentAccess: { confirmed: hasElectronicTender, statedInAnnouncement: hasElectronicTender },
+          electronicSubmission: { confirmed: hasElectronicSubmission, statedInDocuments: hasElectronicSubmission }
+        }
+      }
+    });
+    const period = decision.tenderPeriod;
+    const baseDays = period.baselineDays ?? 0;
+    const finalDays = period.legalMinimumDays ?? baseDays;
     const earliestBidCloseDate = addDays(announcementDate, finalDays);
-    // 廠商請求釋疑期限：等標期 1/4（採購法第41條）
     const clarificationDays = Math.max(1, Math.floor(finalDays / 4));
     const clarificationDeadline = addDays(announcementDate, clarificationDays);
-
     return {
       baseDays,
-      discount,
+      discount: period.reductionDays,
       finalDays,
-      desc,
+      desc: period.trace.join(' '),
       earliestBidCloseDate,
       clarificationDays,
       clarificationDeadline
@@ -396,7 +382,7 @@ export const StatutoryCalculatorModal: React.FC<StatutoryCalculatorModalProps> =
                       onChange={(e) => setHasElectronicTender(e.target.checked)}
                       className="w-4 h-4 text-indigo-600 rounded"
                     />
-                    <span className="font-medium text-slate-800">提供電子領標 (縮短 1 日)</span>
+                    <span className="font-medium text-slate-800">提供電子領標 (縮短 3 日，下限 5 日)</span>
                   </label>
 
                   <label className="flex items-center gap-2 cursor-pointer">
@@ -406,7 +392,7 @@ export const StatutoryCalculatorModal: React.FC<StatutoryCalculatorModalProps> =
                       onChange={(e) => setHasElectronicSubmission(e.target.checked)}
                       className="w-4 h-4 text-indigo-600 rounded"
                     />
-                    <span className="font-medium text-slate-800">允許電子投標 (縮短 1 日)</span>
+                    <span className="font-medium text-slate-800">允許電子投標 (縮短 2 日，下限 5 日)</span>
                   </label>
                 </div>
               </div>
@@ -419,7 +405,7 @@ export const StatutoryCalculatorModal: React.FC<StatutoryCalculatorModalProps> =
                   </span>
                 </div>
                 <div className="text-xs text-indigo-800 leading-relaxed">
-                  {tenderResult.desc}，扣除電子領投標優惠 {tenderResult.discount} 日，法定等標期不得少於 {tenderResult.finalDays} 日。
+                  {tenderResult.desc}，電子領投標合計縮短 {tenderResult.discount} 日並守法定下限，法定等標期不得少於 {tenderResult.finalDays} 日。
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">

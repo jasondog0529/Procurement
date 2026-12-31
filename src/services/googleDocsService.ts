@@ -257,3 +257,82 @@ export async function createProcurementDoc(
     caseFolderUrl: targetSubfolder.caseFolderUrl
   };
 }
+
+/**
+ * 批次 B：以決策表與 1-1 事實表產生的自訂簽呈內容建立 Google Doc。
+ * 每次建立新版本（標題加時間戳），不靜默覆蓋既有簽呈；草稿標題由呼叫端標示。
+ */
+export async function createCustomProcurementDoc(
+  caseItem: ProcurementCase,
+  title: string,
+  bodyText: string,
+  accessToken: string,
+  sharedRootFolderId?: string,
+  driveOptions?: DriveFolderPermissionOptions
+): Promise<DocCreationResult> {
+  if (!accessToken) throw new Error('缺少 Google 授權憑證');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const versionedTitle = `${title}（${stamp}）`;
+  const targetSubfolder = await ensureCaseSubfolder(
+    caseItem.caseNumber,
+    caseItem.caseName,
+    '01_需求簽核',
+    accessToken,
+    caseItem.driveRootFolderId,
+    sharedRootFolderId,
+    driveOptions
+  );
+
+  const createRes = await fetch('https://docs.googleapis.com/v1/documents', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ title: versionedTitle })
+  });
+  if (!createRes.ok) {
+    const err = await createRes.json().catch(() => ({}));
+    throw new Error(`建立 Google Doc 失敗: ${err.error?.message || createRes.statusText}`);
+  }
+  const docData = await createRes.json();
+  const documentId = docData.documentId;
+  const documentUrl = `https://docs.google.com/document/d/${documentId}/edit`;
+
+  const updateRes = await fetch(`https://docs.googleapis.com/v1/documents/${documentId}:batchUpdate`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      requests: [{ insertText: { location: { index: 1 }, text: bodyText } }]
+    })
+  });
+  if (!updateRes.ok) {
+    const err = await updateRes.json().catch(() => ({}));
+    throw new Error(`寫入 Google Doc 內容失敗: ${err.error?.message || updateRes.statusText}`);
+  }
+
+  const moveRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${documentId}?addParents=${targetSubfolder.subfolderId}&removeParents=root&supportsAllDrives=true`,
+    {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${accessToken}` }
+    }
+  );
+  if (!moveRes.ok) {
+    const err = await moveRes.json().catch(() => ({}));
+    throw new Error(`文件已建立但搬移至 01_需求簽核失敗: ${err.error?.message || moveRes.statusText}（${documentUrl}）`);
+  }
+
+  return {
+    documentId,
+    documentUrl,
+    title: versionedTitle,
+    alreadyExists: false,
+    targetSubfolderName: targetSubfolder.subfolderName,
+    caseFolderId: targetSubfolder.caseFolderId,
+    caseFolderUrl: targetSubfolder.caseFolderUrl
+  };
+}

@@ -25,6 +25,7 @@ import {
   getDaysDiff
 } from '../services/procurementDefaults';
 import { normalizeEmail, WorkspaceMember } from '../services/permissions';
+import { ProcurementDecisionPanel } from './ProcurementDecisionPanel';
 import {
   computeBudgetSummary,
   computeCaseReimbursementStats,
@@ -61,7 +62,7 @@ interface CaseDetailModalProps {
   isOpen: boolean;
   onClose: () => void;
   caseItem?: ProcurementCase | null;
-  initialTab?: 'overview' | 'billing' | 'expansion';
+  initialTab?: 'overview' | 'billing' | 'expansion' | 'decision';
   budgets: BudgetItem[];
   allCases: ProcurementCase[];
   onEditCase: (caseItem: ProcurementCase) => void;
@@ -69,6 +70,7 @@ interface CaseDetailModalProps {
   onCreateDriveFolder: (caseItem: ProcurementCase) => void;
   onSyncCalendar: (caseItem: ProcurementCase) => void;
   onCreateDocMemo: (caseItem: ProcurementCase) => void;
+  onCreateDecisionDoc?: (caseItem: ProcurementCase, title: string, bodyText: string, isFormal: boolean) => void;
   onCreateVendorForm: (caseItem: ProcurementCase) => void;
   onAdvanceStage?: (caseItem: ProcurementCase, nextStageId: StageId) => void;
   onRevertStage?: (caseItem: ProcurementCase, prevStageId: StageId) => void;
@@ -124,6 +126,7 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
   onCreateDriveFolder,
   onSyncCalendar,
   onCreateDocMemo,
+  onCreateDecisionDoc,
   onCreateVendorForm,
   onAdvanceStage,
   onRevertStage,
@@ -144,7 +147,7 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
   pendingDirtyCount = 0,
   isCloudSyncing = false
 }) => {
-  const [activeTab, setActiveTab] = useState<'overview' | 'billing' | 'expansion'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'overview' | 'billing' | 'expansion' | 'decision'>(initialTab);
   const [frequencyInput, setFrequencyInput] = useState<PaymentFrequency>('once');
   const [contractStartInput, setContractStartInput] = useState<string>('');
   const [contractEndInput, setContractEndInput] = useState<string>('');
@@ -465,6 +468,16 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
               <span>
                 後續擴充與期程{caseItem.followOnExpansion?.enabled ? ' (已啟用)' : ''}
               </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('decision')}
+              className={`inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 rounded-lg font-bold transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'decision' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <FileCheck2 className="w-3.5 h-3.5" />
+              <span>決策表與 1-1 簽呈</span>
             </button>
           </div>
 
@@ -906,6 +919,12 @@ export const CaseDetailModal: React.FC<CaseDetailModalProps> = ({
                 </div>
               )}
             </>
+          ) : activeTab === 'decision' ? (
+            <ProcurementDecisionPanel
+              caseItem={caseItem}
+              canEdit={canEditCase}
+              onCreateDoc={(c, title, bodyText, isFormal) => onCreateDecisionDoc?.(c, title, bodyText, isFormal)}
+            />
           ) : activeTab === 'billing' ? (
             /* ================= 分頁 2：履約分期計價與預算核銷 ================= */
             <div className="space-y-5">
